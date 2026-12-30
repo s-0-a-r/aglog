@@ -14,7 +14,7 @@ mise trust && mise install
 
 ## Status
 
-Repository initialized with the v0.1 specification. Implementation starts at Milestone 1 (foundation, JSONL parsers, `bsqlite` incremental index with CJK bigram FTS5, and `aglog index`).
+Milestone 1 is complete (package foundation, Claude/Codex/Antigravity JSONL parsers, `bsqlite` incremental indexer with CJK bigram FTS5, `verify` idempotency tests, and `aglog index`). Milestone 2 (`search`, `show`, `stats`) is next.
 
 ## License
 

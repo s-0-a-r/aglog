@@ -1,0 +1,135 @@
+/// CLI parsing and end-to-end `aglog index` tests using `MemFs` and `Stdio.Capture`.
+namespace aglog
+
+test "cli parses index flags and overrides" {
+    let parsed = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["index", "--full", "--json", "--db-path", "/tmp/idx.db", "--claude-dir", "/c"],
+    )?
+    let .Index(args) = parsed
+    assert args.full
+    assert args.json
+    assert args.db_path == .Some("/tmp/idx.db")
+    assert args.claude_dir == .Some("/c")
+    assert args.codex_dir is .None
+}
+
+test "cli reports help with exit 0 and invalid flag with exit 2" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc_help = run_cli(["--help"])
+        assert rc_help == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("index")
+    }
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let rc_bad = run_cli(["index", "--unknown-flag"])
+        assert rc_bad == 2
+    }
+}
+
+test "run_cli index runs initial, skip, and append syncs end to end" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        std.sys.Fs.make_dir_all("/fx/claude/proj")?
+        std.sys.Fs.make_dir_all("/fx/codex/2026/12/30")?
+        std.sys.Fs.make_dir_all("/fx/agy/c1/.system_generated/logs")?
+        std.sys.Fs.make_dir_all("/fx/t3/p1/antigravity-acp/brain/c2/.system_generated/logs")?
+
+        let claude_file = "/fx/claude/proj/s1.jsonl"
+        std.sys.write_text(
+            claude_file,
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-30T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"増分インデックスの確認\"}]}}\n",
+        )?
+        std.sys.write_text(
+            "/fx/codex/2026/12/30/r1.jsonl",
+            "{\"timestamp\":\"2026-12-30T00:00:01Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\"}}\n{\"timestamp\":\"2026-12-30T00:00:02Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello codex\"}]}}\n",
+        )?
+        std.sys.write_text(
+            "/fx/codex/session_index.jsonl",
+            "{\"id\":\"cx1\",\"thread_name\":\"Codex session\",\"updated_at\":\"2026-12-30T00:00:03Z\"}\n",
+        )?
+        std.sys.write_text(
+            "/fx/agy/c1/.system_generated/logs/transcript.jsonl",
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T00:00:01Z\",\"content\":\"<USER_REQUEST>hello agy</USER_REQUEST>\"}\n",
+        )?
+        std.sys.write_text(
+            "/fx/t3/p1/antigravity-acp/brain/c2/.system_generated/logs/transcript.jsonl",
+            "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T00:00:01Z\",\"content\":\"<t3_code_instructions>skip</t3_code_instructions><USER_REQUEST>hello t3</USER_REQUEST>\"}\n",
+        )?
+
+        let base_args: Vec<str> = [
+            "index", "--json",
+            "--db-path", "/cache/aglog/index.db",
+            "--claude-dir", "/fx/claude",
+            "--codex-dir", "/fx/codex",
+            "--codex-index", "/fx/codex/session_index.jsonl",
+            "--agy-dir", "/fx/agy",
+            "--agy-t3-dir", "/fx/t3",
+        ]
+
+        // 1. Initial index across all 4 harnesses.
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_cli(base_args)
+            assert rc == 0
+            let json = std.sys.Stdio.Capture.stdout_text()?
+            let report = std.json.decode<aglog.domain.IndexReport>(json)?
+            assert report.processed_files == 4
+            assert report.reindexed_files == 4
+            assert report.skipped_files == 0
+            assert report.indexed_messages == 4
+            assert report.failed_files == 0
+        }
+
+        // Verify `session_index.jsonl` was not indexed as a session, while its title applied to `cx1`.
+        provide { sql.sqlite.Open("/cache/aglog/index.db", .{}) } {
+            let sessions = aglog.db.dump_sessions()?
+            assert sessions.len() == 4
+            let found_cx1 = false
+            let found_c1 = false
+            for s in sessions {
+                assert s.id != "session_index"
+                assert s.id != "transcript"
+                if s.id == "cx1" {
+                    assert s.title == "Codex session"
+                    found_cx1 = true
+                } else if s.id == "c1" {
+                    found_c1 = true
+                }
+            }
+            assert found_cx1
+            assert found_c1
+        }
+
+        // 2. Second run skips all unchanged files.
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_cli(base_args)
+            assert rc == 0
+            let json = std.sys.Stdio.Capture.stdout_text()?
+            let report = std.json.decode<aglog.domain.IndexReport>(json)?
+            assert report.processed_files == 0
+            assert report.skipped_files == 4
+            assert report.indexed_messages == 0
+        }
+
+        // 3. Append one turn to Claude file; only that file re-processes.
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let fd = std.sys.Fs.open(claude_file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(
+            fd,
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"完了しました\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n",
+        )?
+
+        provide { std.sys.Stdio.Capture } {
+            let rc = run_cli(base_args)
+            assert rc == 0
+            let json = std.sys.Stdio.Capture.stdout_text()?
+            let report = std.json.decode<aglog.domain.IndexReport>(json)?
+            assert report.processed_files == 1
+            assert report.reindexed_files == 0
+            assert report.skipped_files == 3
+            assert report.indexed_messages == 1
+        }
+    }
+}

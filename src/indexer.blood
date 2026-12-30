@@ -1,0 +1,310 @@
+/// Incremental file synchronization engine over `discover`, JSONL parsers, and `aglog.db`.
+namespace aglog.indexer
+
+/// Options controlling an incremental or full sync run.
+@derive(Copy, Eq, Show)
+pub struct SyncOptions {
+    pub full: bool = false,
+}
+
+/// Decide whether a discovered file should be skipped, appended, or re-indexed from offset 0.
+pub fn decide_sync(
+    prev: Option<aglog.domain.FileState>,
+    cur: aglog.domain.SourceFile,
+    full: bool,
+) -> aglog.domain.SyncAction {
+    if full {
+        return .Reindex
+    }
+    let .Some(p) = prev else {
+        return .Reindex
+    }
+    if p.inode != 0 && cur.inode != 0 && p.inode != cur.inode {
+        return .Reindex
+    }
+    if cur.size < p.size || cur.size < p.byte_offset {
+        return .Reindex
+    }
+    if cur.size == p.size && cur.mtime_ns == p.mtime_ns && p.byte_offset == cur.size {
+        return .Skip
+    }
+    if cur.size == p.size && cur.mtime_ns != p.mtime_ns {
+        return .Reindex
+    }
+    .Append { from_offset: p.byte_offset }
+}
+
+priv fn file_stem(path: str) -> str {
+    let bs: [u8] = path
+    let start: u64 = 0
+    for i in 0..bs.len {
+        if bs[i] == 47u8 {
+            start = i + 1
+        }
+    }
+    let end = bs.len
+    if path.ends_with(".jsonl") && end >= start + 6 {
+        end -= 6
+    }
+    if end > start {
+        path[start..end].clone()
+    } else {
+        "unknown"
+    }
+}
+
+priv fn is_blank_line(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != 32u8 && b != 9u8 && b != 13u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv struct FileScanResult {
+    session_id: str,
+    committed_offset: u64,
+    next_seq: u64,
+    last_model: str,
+    last_msg_key: str,
+    merged_meta: aglog.domain.SessionPatch,
+    msgs: Vec<aglog.domain.ParsedMessage>,
+}
+
+priv fn scan_source_file(
+    file: aglog.domain.SourceFile,
+    start_offset: u64,
+    initial_sid: str,
+    initial_seq: u64,
+    initial_model: str,
+    initial_msg_key: str,
+) -> FileScanResult needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reader = aglog.jsonl.LogReader.open(file.path, start_offset)?
+    defer aglog.jsonl.LogReader.close(move reader)
+
+    let buf = std.bytes.Bytes.new()
+    let committed_offset = start_offset
+    let claude_state = aglog.parser.claude.ParserState {
+        last_assistant_msg_id: initial_msg_key.clone(),
+    }
+    let codex_state = aglog.parser.codex.ParserState {
+        current_model: initial_model.clone(),
+    }
+    let merged_meta = aglog.domain.SessionPatch {}
+    let msgs: Vec<aglog.domain.ParsedMessage> = []
+
+    loop {
+        let status = reader.next_line(mut buf)?
+        let (is_complete, offset_after) = match status {
+            .Eof => break,
+            .Complete { offset_after } => (true, offset_after),
+            .UnterminatedEof { offset_after } => (false, offset_after),
+        }
+        let line = buf.view_of()
+        if is_blank_line(line) {
+            if is_complete {
+                committed_offset = offset_after
+            }
+            continue
+        }
+        let parsed: Result<aglog.domain.ParseEvent, std.json.Bad> = match file.harness {
+            .Claude => try aglog.parser.claude.parse_line(line, file.path, mut claude_state),
+            .Codex => try aglog.parser.codex.parse_line(line, file.path, mut codex_state),
+            .Agy | .AgyT3 => try aglog.parser.agy.parse_line(line, file.path),
+        }
+        match move parsed {
+            .Ok(ev) => {
+                committed_offset = offset_after
+                match move ev {
+                    .Skip => (),
+                    .SessionMeta(meta) => merged_meta.merge(meta),
+                    .Message { msg, meta } => {
+                        merged_meta.merge(meta)
+                        msgs.push(move msg)
+                    }
+                }
+            }
+            .Err(_) => {
+                // Skip malformed complete lines; hold offset on partial EOF lines for next sync.
+                if is_complete {
+                    committed_offset = offset_after
+                }
+            }
+        }
+    }
+
+    let final_sid = match merged_meta.session_id {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => if !initial_sid.is_empty() {
+            initial_sid.clone()
+        } else if file.harness is .Agy | .AgyT3 {
+            aglog.parser.agy.conversation_id_from_path(file.path)
+        } else {
+            file_stem(file.path)
+        },
+    }
+    let last_model = if !codex_state.current_model.is_empty() {
+        codex_state.current_model
+    } else {
+        match merged_meta.model {
+            .Some(m) if !m.is_empty() => m.clone(),
+            _ => initial_model.clone(),
+        }
+    }
+    FileScanResult {
+        session_id: final_sid,
+        committed_offset,
+        next_seq: initial_seq + msgs.len(),
+        last_model,
+        last_msg_key: claude_state.last_assistant_msg_id,
+        merged_meta,
+        msgs,
+    }
+}
+
+priv fn read_codex_titles(path: str) -> Vec<aglog.parser.codex.CodexIndexEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let reader = aglog.jsonl.LogReader.open(path, 0)?
+    defer aglog.jsonl.LogReader.close(move reader)
+    let buf = std.bytes.Bytes.new()
+    let entries: Vec<aglog.parser.codex.CodexIndexEntry> = []
+    loop {
+        match reader.next_line(mut buf)? {
+            .Eof => break,
+            .Complete { .. } | .UnterminatedEof { .. } => {
+                let line = buf.view_of()
+                if is_blank_line(line) {
+                    continue
+                }
+                if (try aglog.parser.codex.parse_index_line(line)) is .Ok(.Some(entry)) {
+                    entries.push(move entry)
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Synchronize all discovered source files into the active `sql.Db` index.
+pub fn sync(
+    cfg: aglog.discover.SourceConfig,
+    opts: SyncOptions,
+) -> aglog.domain.IndexReport needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error } {
+    let timer = std.time.Timer.start()
+    aglog.db.init_schema()?
+
+    if opts.full {
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                aglog.db.clear_all()?
+            }
+        }?
+    }
+
+    let report = aglog.domain.IndexReport {}
+    let files = aglog.discover.discover_files(cfg)
+
+    for file in files {
+        let prev = aglog.db.get_file_state(file.path)?
+        let action = decide_sync(prev, file, opts.full)
+        let (is_reindex, start_offset, init_sid, init_seq, init_model, init_msg_key) = match (action, prev) {
+            (.Skip, _) => {
+                report.skipped_files += 1
+                continue
+            }
+            (.Reindex, p) => (true, 0u64, "", 0u64, "", ""),
+            (.Append { from_offset }, .Some(p)) => {
+                let fo: u64 = from_offset
+                let ns: u64 = p.next_seq
+                (
+                    false,
+                    fo,
+                    p.session_id.clone(),
+                    ns,
+                    p.last_model.clone(),
+                    p.last_msg_key.clone(),
+                )
+            }
+            (.Append { from_offset }, .None) => {
+                let fo: u64 = from_offset
+                (true, fo, "", 0u64, "", "")
+            }
+        }
+        let scan_res = try scan_source_file(file, start_offset, init_sid, init_seq, init_model, init_msg_key)
+        let .Ok(scan) = scan_res else {
+            report.failed_files += 1
+            continue
+        }
+        let had_prev = prev is .Some(_)
+        let prev_sid_to_delete = if is_reindex {
+            match prev {
+                .Some(p) => p.session_id.clone(),
+                .None => "",
+            }
+        } else {
+            ""
+        }
+        let final_sid = if is_reindex || prev is .None {
+            match aglog.db.session_source_path(scan.session_id)? {
+                .Some(owner) if owner != file.path => {
+                    let digest = std.enc.hex_32(std.crypto.sha256(file.path))
+                    let short = digest[0..8].clone()
+                    "${scan.session_id}#$short"
+                }
+                _ => scan.session_id.clone(),
+            }
+        } else {
+            scan.session_id.clone()
+        }
+        let added = scan.msgs.len()
+        let start_seq = init_seq
+        let state = aglog.domain.FileState {
+            path: file.path.clone(),
+            harness: file.harness,
+            session_id: final_sid.clone(),
+            mtime_ns: file.mtime_ns,
+            size: file.size,
+            inode: file.inode,
+            byte_offset: aglog.domain.clamp_offset(scan.committed_offset),
+            next_seq: aglog.domain.clamp_seq(scan.next_seq),
+            last_model: scan.last_model,
+            last_msg_key: scan.last_msg_key,
+        }
+        sql.tx_write { mut tx =>
+            provide { sql.InTx(tx.id()) } {
+                if is_reindex && (!prev_sid_to_delete.is_empty() || had_prev) {
+                    aglog.db.delete_file_and_session(file.path, prev_sid_to_delete)?
+                }
+                if added > 0 || !scan.merged_meta.is_empty() {
+                    aglog.db.apply_session_update(final_sid, file.harness, file.path, scan.merged_meta, added)?
+                }
+                if added > 0 {
+                    aglog.db.insert_messages(final_sid, start_seq, scan.msgs.view_of())?
+                }
+                aglog.db.upsert_file_state(state)?
+            }
+        }?
+        report.processed_files += 1
+        if is_reindex {
+            report.reindexed_files += 1
+        }
+        report.indexed_messages += added
+    }
+
+    if cfg.codex_index_path is .Some(idx_path) {
+        if (try read_codex_titles(idx_path)) is .Ok(entries) {
+            if !entries.is_empty() {
+                sql.tx_write { mut tx =>
+                    provide { sql.InTx(tx.id()) } {
+                        for entry in entries {
+                            aglog.db.update_codex_title(entry.session_id, entry.thread_name)?
+                        }
+                    }
+                }?
+            }
+        }
+    }
+
+    report.elapsed_ms = timer.elapsed_ms()
+    report
+}

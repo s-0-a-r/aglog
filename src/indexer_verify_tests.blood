@@ -1,0 +1,274 @@
+/// Deterministic and `pkg/verify` property tests for incremental indexing idempotency.
+namespace aglog.indexer
+
+priv fn make_claude_user(sid: str, text: str, ts: str) -> str {
+    "{\"type\":\"user\",\"sessionId\":\"$sid\",\"cwd\":\"/repo\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}\n"
+}
+
+priv fn make_claude_assistant(sid: str, mid: str, text: str, ts: str, out_tok: u64) -> str {
+    "{\"type\":\"assistant\",\"sessionId\":\"$sid\",\"timestamp\":\"$ts\",\"message\":{\"id\":\"$mid\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}],\"usage\":{\"input_tokens\":5,\"output_tokens\":$out_tok}}}\n"
+}
+
+priv fn make_codex_user(text: str, ts: str) -> str {
+    "{\"timestamp\":\"$ts\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]}}}\n"
+}
+
+priv fn make_agy_user(text: str, ts: str) -> str {
+    "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"$ts\",\"content\":\"<USER_REQUEST>$text</USER_REQUEST>\"}\n"
+}
+
+priv fn append_file_text(path: str, chunk: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, chunk)?
+}
+
+priv fn snapshot_matches_full_oracle(
+    cfg: aglog.discover.SourceConfig,
+    inc_sessions: [aglog.db.SessionSnapshot],
+    inc_messages: [aglog.db.MessageSnapshot],
+    inc_jp: [aglog.db.SearchHit],
+    inc_en: [aglog.db.SearchHit],
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let res: Option<bool> = try {
+        provide { sql.sqlite.Memory } {
+            let _ = sync(cfg, .{ full: true })?
+            let full_sessions = aglog.db.dump_sessions()?
+            let full_messages = aglog.db.dump_messages()?
+            let full_jp = aglog.db.search_messages("増分", true, 50)?
+            let full_en = aglog.db.search_messages("alpha", true, 50)?
+            inc_sessions == full_sessions.view_of()
+                && inc_messages == full_messages.view_of()
+                && inc_jp.len == full_jp.len()
+                && inc_en.len == full_en.len()
+        }
+    }
+    res ?? false
+}
+
+test "verify incremental sync matches full reindex across append, partial line, truncate, and same-size replace" {
+    let rt = verify.ReachTracker.new()
+    rt.expect(.Sometimes, "skip")
+    rt.expect(.Sometimes, "append")
+    rt.expect(.Sometimes, "partial_line_resume")
+    rt.expect(.Sometimes, "truncate_reindex")
+    rt.expect(.Sometimes, "same_size_replace")
+    rt.expect(.Sometimes, "full_reindex")
+
+    let saw_skip = false
+    let saw_append = false
+    let saw_partial = false
+    let saw_truncate = false
+    let saw_replace = false
+    let saw_full = false
+
+    let ok_proof = verify.check(seed: 2026, trials: 40) { mut t =>
+        let ops = t.vec<u64>(10) { mut t => t.pick(6) }
+        let res: Option<bool> = try {
+            provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+                std.sys.Fs.make_dir_all("/h/.claude/projects/p")?
+                std.sys.Fs.make_dir_all("/h/.codex/sessions/2026/12/30")?
+                std.sys.Fs.make_dir_all("/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs")?
+
+                let claude_path = "/h/.claude/projects/p/s1.jsonl"
+                let codex_path = "/h/.codex/sessions/2026/12/30/r1.jsonl"
+                let agy_path = "/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"
+                let codex_idx = "/h/.codex/session_index.jsonl"
+
+                std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+                std.sys.write_text(claude_path, make_claude_user("s1", "alpha 増分 seed", "2026-12-30T00:00:01Z"))?
+                std.sys.write_text(codex_path, "{\"timestamp\":\"2026-12-30T00:00:01Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\"}}\n")?
+                std.sys.write_text(codex_idx, "{\"id\":\"cx1\",\"thread_name\":\"Codex title\",\"updated_at\":\"2026-12-30T00:00:02Z\"}\n")?
+                std.sys.write_text(agy_path, make_agy_user("alpha agy", "2026-12-30T00:00:01Z"))?
+
+                let cfg = aglog.discover.SourceConfig {
+                    claude_dir: .Some("/h/.claude/projects"),
+                    codex_dir: .Some("/h/.codex/sessions"),
+                    codex_index_path: .Some(codex_idx),
+                    agy_dir: .Some("/h/.gemini/antigravity-cli/brain"),
+                }
+
+                let ok = true
+                provide { sql.sqlite.Memory } {
+                    let _ = sync(cfg, .{})?
+                    let seq: u64 = 1
+                    for op in ops {
+                        std.sys.Clock.Test.advance(std.time.seconds(10))
+                        match op {
+                            0 => {
+                                // Re-sync unchanged files.
+                                let r = sync(cfg, .{})?
+                                if r.skipped_files != 3 {
+                                    ok = false
+                                }
+                                saw_skip = true
+                            }
+                            1 => {
+                                // Append complete valid turns + skipped blob.
+                                let ts = "2026-12-30T00:00:1${seq}Z"
+                                let mid = "m${seq}"
+                                let chunk = "{\"type\":\"api-request-blob\",\"body\":\"ignored\"}\n"
+                                chunk.push(make_claude_assistant("s1", mid, "alpha 増分 reply $seq", ts, 7))
+                                append_file_text(claude_path, chunk)?
+                                append_file_text(codex_path, make_codex_user("alpha codex $seq", ts))?
+                                let r = sync(cfg, .{})?
+                                if r.processed_files < 2 {
+                                    ok = false
+                                }
+                                saw_append = true
+                                seq += 1
+                            }
+                            2 => {
+                                // Append partial JSON line, sync (offset holds), then finish line and sync.
+                                let full_line = make_claude_user("s1", "partial 増分 $seq", "2026-12-30T00:01:0${seq}Z")
+                                let half = full_line.len() / 2
+                                let split = full_line.floor_char_boundary(half)
+                                let p1 = full_line[0..split].clone()
+                                let p2 = full_line[split..full_line.len()].clone()
+                                append_file_text(claude_path, p1)?
+                                let before = aglog.db.dump_messages()?.len()
+                                let _ = sync(cfg, .{})?
+                                let mid_len = aglog.db.dump_messages()?.len()
+                                if mid_len != before {
+                                    ok = false
+                                }
+                                append_file_text(claude_path, p2)?
+                                let _ = sync(cfg, .{})?
+                                let after = aglog.db.dump_messages()?.len()
+                                if after != before + 1 {
+                                    ok = false
+                                }
+                                saw_partial = true
+                                seq += 1
+                            }
+                            3 => {
+                                // Truncate and rewrite smaller.
+                                std.sys.write_text(claude_path, make_claude_user("s1", "short 増分", "2026-12-30T00:02:00Z"))?
+                                let r = sync(cfg, .{})?
+                                if r.reindexed_files < 1 {
+                                    ok = false
+                                }
+                                saw_truncate = true
+                            }
+                            4 => {
+                                // Same-size replacement with newer mtime.
+                                let a = make_agy_user("alpha one", "2026-12-30T00:03:00Z")
+                                let b = make_agy_user("bravo two", "2026-12-30T00:03:00Z")
+                                assert a.len() == b.len()
+                                let cur = std.sys.Fs.read_text(agy_path)?
+                                let next = if cur == a { b } else { a }
+                                std.sys.write_text(agy_path, next)?
+                                let r = sync(cfg, .{})?
+                                if r.reindexed_files < 1 {
+                                    ok = false
+                                }
+                                saw_replace = true
+                            }
+                            _ => {
+                                let r = sync(cfg, .{ full: true })?
+                                if r.reindexed_files != 3 {
+                                    ok = false
+                                }
+                                saw_full = true
+                            }
+                        }
+                        if !ok {
+                            break
+                        }
+                    }
+                    if ok {
+                        let inc_s = aglog.db.dump_sessions()?
+                        let inc_m = aglog.db.dump_messages()?
+                        let inc_jp = aglog.db.search_messages("増分", true, 50)?
+                        let inc_en = aglog.db.search_messages("alpha", true, 50)?
+                        ok = snapshot_matches_full_oracle(
+                            cfg,
+                            inc_s.view_of(),
+                            inc_m.view_of(),
+                            inc_jp.view_of(),
+                            inc_en.view_of(),
+                        )
+                    }
+                }
+                ok
+            }
+        }
+        res ?? false
+    }
+
+    rt.sometimes("skip", saw_skip)
+    rt.sometimes("append", saw_append)
+    rt.sometimes("partial_line_resume", saw_partial)
+    rt.sometimes("truncate_reindex", saw_truncate)
+    rt.sometimes("same_size_replace", saw_replace)
+    rt.sometimes("full_reindex", saw_full)
+
+    ok_proof.assert_ok()
+    rt.assert_all()
+}
+
+test "sync indexes colliding codex branches, 2-meta subagent rollouts, and copied claude files without error" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h/.codex/sessions/2026/12/30")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p1")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p2")?
+
+        let cx_base = "/h/.codex/sessions/2026/12/30/rollout-2026-12-30T01-00-00-cx1.jsonl"
+        let cx_branch = "/h/.codex/sessions/2026/12/30/rollout-2026-12-30T01-05-00-cx1_r2.jsonl"
+        let cx_sub = "/h/.codex/sessions/2026/12/30/rollout-2026-12-30T01-02-00-child1.jsonl"
+        let cl_copy1 = "/h/.claude/projects/p1/dup.jsonl"
+        let cl_copy2 = "/h/.claude/projects/p2/dup.jsonl"
+
+        let cx_msg = make_codex_user("branch msg", "2026-12-30T01:05:01Z")
+        std.sys.write_text(
+            cx_base,
+            "{\"timestamp\":\"2026-12-30T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\",\"source\":\"vscode\",\"thread_source\":\"user\"}}\n$cx_msg",
+        )?
+        std.sys.write_text(
+            cx_branch,
+            "{\"timestamp\":\"2026-12-30T01:05:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\",\"source\":\"vscode\",\"thread_source\":\"user\"}}\n$cx_msg",
+        )?
+        std.sys.write_text(
+            cx_sub,
+            "{\"timestamp\":\"2026-12-30T01:02:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"child1\",\"cwd\":\"/repo\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx1\"}}},\"thread_source\":\"subagent\",\"forked_from_id\":\"cx1\"}}\n{\"timestamp\":\"2026-12-30T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\",\"source\":\"vscode\",\"thread_source\":\"user\"}}\n$cx_msg",
+        )?
+        let cl_body = make_claude_user("same-sid", "copied prompt", "2026-12-30T02:00:00Z")
+        std.sys.write_text(cl_copy1, cl_body)?
+        std.sys.write_text(cl_copy2, cl_body)?
+
+        let cfg = aglog.discover.SourceConfig {
+            claude_dir: .Some("/h/.claude/projects"),
+            codex_dir: .Some("/h/.codex/sessions"),
+        }
+        provide { sql.sqlite.Memory } {
+            let report = sync(cfg, .{})?
+            assert report.processed_files == 5
+            assert report.failed_files == 0
+            let sessions = aglog.db.dump_sessions()?
+            assert sessions.len() == 5
+            let found_base = false
+            let found_branch = false
+            let found_child = false
+            let found_orig_cl = false
+            let found_hashed_cl = false
+            for s in sessions {
+                if s.id == "cx1" {
+                    found_base = true
+                } else if s.id == "cx1_r2" {
+                    found_branch = true
+                } else if s.id == "child1" && s.is_subagent == 1 && s.parent_session_id == "cx1" {
+                    found_child = true
+                } else if s.id == "same-sid" {
+                    found_orig_cl = true
+                } else if s.id.starts_with("same-sid#") {
+                    found_hashed_cl = true
+                }
+            }
+            assert found_base
+            assert found_branch
+            assert found_child
+            assert found_orig_cl
+            assert found_hashed_cl
+        }
+    }
+}

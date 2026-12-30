@@ -1,0 +1,436 @@
+/// Fast-skip JSONL parser for Codex rollout sessions and `session_index.jsonl`.
+namespace aglog.parser.codex
+
+/// Line-level classification used to skip tool outputs and reasoning with zero allocations.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Skip,
+    SessionMeta,
+    TurnContext,
+    UserMessage,
+    AgentMessage,
+    ItemCompletedUser,
+    AssistantMessage,
+    TokenCount,
+}
+
+/// Per-file parser state tracking the active model reported by `turn_context`.
+@derive(Eq, Show)
+pub struct ParserState {
+    pub current_model: str = "",
+}
+
+/// One row from `~/.codex/session_index.jsonl`.
+@derive(Eq, Show)
+pub struct CodexIndexEntry {
+    pub session_id: str,
+    pub thread_name: str,
+    pub updated_at: str,
+}
+
+priv fn classify_event_payload(p: std.json.Cursor) -> LineKind fails { std.json.Bad } {
+    if !(p.kind()? is .Object) {
+        return .Skip
+    }
+    let pt = p.opt_str_raw("type")?
+    let .Some(pt_raw) = pt else {
+        return .Skip
+    }
+    if aglog.jsonl.bytes_eq(pt_raw, "user_message") {
+        .UserMessage
+    } else if aglog.jsonl.bytes_eq(pt_raw, "agent_message") {
+        .AgentMessage
+    } else if aglog.jsonl.bytes_eq(pt_raw, "token_count") {
+        .TokenCount
+    } else if aglog.jsonl.bytes_eq(pt_raw, "item_completed") {
+        let .Some(item) = p.opt_field("item")? else {
+            return .Skip
+        }
+        if !(item.kind()? is .Object) {
+            return .Skip
+        }
+        match item.opt_str_raw("type")? {
+            .Some(it_raw) if aglog.jsonl.bytes_eq(it_raw, "UserMessage") => .ItemCompletedUser,
+            _ => .Skip,
+        }
+    } else {
+        .Skip
+    }
+}
+
+priv fn classify_response_payload(p: std.json.Cursor) -> LineKind fails { std.json.Bad } {
+    if !(p.kind()? is .Object) {
+        return .Skip
+    }
+    let is_message = false
+    let is_assistant = false
+    let iter = p
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("type") {
+            if f.value.kind()? is .Str && aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "message") {
+                is_message = true
+            } else {
+                return .Skip
+            }
+        } else if f.key_eq("role") {
+            if f.value.kind()? is .Str && aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "assistant") {
+                is_assistant = true
+            } else {
+                return .Skip
+            }
+        }
+    }
+    if is_message && is_assistant {
+        .AssistantMessage
+    } else {
+        .Skip
+    }
+}
+
+/// Classify a Codex JSONL line with zero heap allocations.
+pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    let iter = root
+    while iter.next_field()? is .Some(f) {
+        if f.key_eq("type") {
+            if !(f.value.kind()? is .Str) {
+                return .Skip
+            }
+            let raw = f.value.as_str_raw()?
+            if aglog.jsonl.bytes_eq(raw, "session_meta") {
+                return .SessionMeta
+            } else if aglog.jsonl.bytes_eq(raw, "turn_context") {
+                return .TurnContext
+            } else if aglog.jsonl.bytes_eq(raw, "event_msg") {
+                let .Some(p) = root.opt_field("payload")? else {
+                    return .Skip
+                }
+                return classify_event_payload(p)?
+            } else if aglog.jsonl.bytes_eq(raw, "response_item") {
+                let .Some(p) = root.opt_field("payload")? else {
+                    return .Skip
+                }
+                return classify_response_payload(p)?
+            }
+            return .Skip
+        }
+    }
+    .Skip
+}
+
+priv fn extract_content_blocks(content_c: std.json.Cursor, want_output_text: bool) -> str fails { std.json.Bad } {
+    match content_c.kind()? {
+        .Str => content_c.as_str()?,
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let iter = content_c
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let matched = false
+                    let text_val: Option<str> = .None
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("type") && f.value.kind()? is .Str {
+                            let tr = f.value.as_str_raw()?
+                            if aglog.jsonl.bytes_eq(tr, "text")
+                                || (want_output_text && aglog.jsonl.bytes_eq(tr, "output_text"))
+                            {
+                                matched = true
+                            } else {
+                                matched = false
+                                break
+                            }
+                        } else if f.key_eq("text") && f.value.kind()? is .Str {
+                            text_val = .Some(f.value.as_str()?)
+                        }
+                    }
+                    if matched {
+                        if text_val is .Some(t) {
+                            if !t.is_empty() {
+                                if !out.is_empty() {
+                                    out.push_byte(10u8)
+                                }
+                                out.push_str(t)
+                            }
+                        }
+                    }
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        _ => "",
+    }
+}
+
+priv fn extract_parent_from_source(src_c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(sub_c) = src_c.opt_field("subagent")? else {
+        return .None
+    }
+    if !(sub_c.kind()? is .Object) {
+        return .None
+    }
+    let .Some(spawn_c) = sub_c.opt_field("thread_spawn")? else {
+        return .None
+    }
+    if !(spawn_c.kind()? is .Object) {
+        return .None
+    }
+    spawn_c.opt_str("parent_thread_id")?
+}
+
+/// Disambiguate Codex branch/retry rollouts (`<thread_id>_<rollout_id>.jsonl`) sharing `session_meta.id`.
+pub fn session_id_for_path(path: str, meta_id: str) -> str {
+    let bs: [u8] = path
+    let start: u64 = 0
+    for i in 0..bs.len {
+        if bs[i] == 47u8 {
+            start = i + 1
+        }
+    }
+    let end = bs.len
+    if path.ends_with(".jsonl") && end >= start + 6 {
+        end -= 6
+    }
+    let stem = if end > start { path[start..end].clone() } else { "" }
+    if !meta_id.is_empty() {
+        let sn = stem.len()
+        if std.text.find_sub_in(stem, 0, sn, meta_id) is .Some(at) {
+            let suffix_at = at + meta_id.len()
+            let sbs: [u8] = stem
+            if suffix_at < sn && sbs[suffix_at] == 95u8 {
+                return stem[at..sn].clone()
+            }
+        }
+        return meta_id.clone()
+    }
+    stem
+}
+
+/// Parse one Codex rollout JSONL line, updating `state.current_model`.
+pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain.ParseEvent fails { std.json.Bad } {
+    let kind = classify(line)?
+    match kind {
+        .Skip => .Skip,
+        .SessionMeta => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            if !(p.kind()? is .Object) {
+                return .Skip
+            }
+            let raw_sid = p.opt_str("id")? ?? (p.opt_str("session_id")? ?? "")
+            let sid = session_id_for_path(path, raw_sid)
+            let cwd = p.opt_str("cwd")?
+            let branch: Option<str> = match p.opt_field("git")? {
+                .Some(g) => if g.kind()? is .Object { g.opt_str("branch")? } else { .None },
+                _ => .None,
+            }
+            let is_sub = false
+            let parent: Option<str> = .None
+            if p.opt_field("source")? is .Some(src_c) {
+                if src_c.kind()? is .Object {
+                    is_sub = true
+                    parent = extract_parent_from_source(src_c)?
+                }
+            }
+            if p.opt_str("thread_source")? is .Some(tsrc) {
+                if tsrc == "subagent" || tsrc == "guardian_review" {
+                    is_sub = true
+                }
+            }
+            if parent is .None {
+                parent = p.opt_str("forked_from_id")?
+            }
+            let meta = aglog.domain.SessionPatch {
+                session_id: if sid.is_empty() { .None } else { .Some(sid) },
+                cwd,
+                git_branch: branch,
+                is_subagent: if is_sub { .Some(true) } else { .None },
+                parent_session_id: parent,
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+        }
+        .TurnContext => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            if !(p.kind()? is .Object) {
+                return .Skip
+            }
+            let model = p.opt_str("model")? ?? ""
+            if !model.is_empty() {
+                state.current_model = model.clone()
+            }
+            let meta = aglog.domain.SessionPatch {
+                cwd: p.opt_str("cwd")?,
+                model: if model.is_empty() { .None } else { .Some(model) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts) },
+            }
+            if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+        }
+        .UserMessage => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let raw = p.opt_str("message")? ?? ""
+            let text = aglog.normalize.strip_wrappers(raw)
+            if text.is_empty() {
+                return .Skip
+            }
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Message {
+                msg: aglog.domain.ParsedMessage {
+                    role: .User,
+                    content: text,
+                    timestamp: ts,
+                },
+                meta,
+            }
+        }
+        .ItemCompletedUser => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let .Some(item) = p.opt_field("item")? else {
+                return .Skip
+            }
+            let .Some(content_c) = item.opt_field("content")? else {
+                return .Skip
+            }
+            let raw = extract_content_blocks(content_c, false)?
+            let text = aglog.normalize.strip_wrappers(raw)
+            if text.is_empty() {
+                return .Skip
+            }
+            let ext_id = item.opt_str("id")? ?? ""
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Message {
+                msg: aglog.domain.ParsedMessage {
+                    role: .User,
+                    content: text,
+                    timestamp: ts,
+                    external_id: ext_id,
+                },
+                meta,
+            }
+        }
+        .AssistantMessage => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let .Some(content_c) = p.opt_field("content")? else {
+                return .Skip
+            }
+            let raw = extract_content_blocks(content_c, true)?
+            let text = aglog.normalize.strip_wrappers(raw)
+            if text.is_empty() {
+                return .Skip
+            }
+            let ext_id = p.opt_str("id")? ?? ""
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Message {
+                msg: aglog.domain.ParsedMessage {
+                    role: .Assistant,
+                    content: text,
+                    timestamp: ts,
+                    model: state.current_model.clone(),
+                    external_id: ext_id,
+                },
+                meta,
+            }
+        }
+        .AgentMessage => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let raw = p.opt_str("message")? ?? ""
+            let text = aglog.normalize.strip_wrappers(raw)
+            if text.is_empty() {
+                return .Skip
+            }
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Message {
+                msg: aglog.domain.ParsedMessage {
+                    role: .Assistant,
+                    content: text,
+                    timestamp: ts,
+                    model: state.current_model.clone(),
+                },
+                meta,
+            }
+        }
+        .TokenCount => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let .Some(info) = p.opt_field("info")? else {
+                return .Skip
+            }
+            if !(info.kind()? is .Object) {
+                return .Skip
+            }
+            let .Some(total) = info.opt_field("total_token_usage")? else {
+                return .Skip
+            }
+            if !(total.kind()? is .Object) {
+                return .Skip
+            }
+            let usage = aglog.domain.TokenUsage {
+                input_tokens: aglog.domain.clamp_tokens(total.u64_or("input_tokens", 0)?),
+                cache_read_tokens: aglog.domain.clamp_tokens(total.u64_or("cached_input_tokens", 0)?),
+                cache_write_tokens: aglog.domain.clamp_tokens(total.u64_or("cache_write_input_tokens", 0)?),
+                output_tokens: aglog.domain.clamp_tokens(total.u64_or("output_tokens", 0)?),
+            }
+            .SessionMeta(aglog.domain.SessionPatch {
+                updated_at: if ts.is_empty() { .None } else { .Some(ts) },
+                token_total_override: .Some(usage),
+            })
+        }
+    }
+}
+
+/// Parse one line of `~/.codex/session_index.jsonl`.
+pub fn parse_index_line(line: [u8]) -> Option<CodexIndexEntry> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(line)
+    if !(root.kind()? is .Object) {
+        return .None
+    }
+    let sid = root.opt_str("id")? ?? ""
+    let title = root.opt_str("thread_name")? ?? ""
+    if sid.is_empty() || title.is_empty() {
+        return .None
+    }
+    .Some(CodexIndexEntry {
+        session_id: sid,
+        thread_name: title,
+        updated_at: root.opt_str("updated_at")? ?? "",
+    })
+}

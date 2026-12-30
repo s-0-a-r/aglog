@@ -1,0 +1,335 @@
+/// `bsqlite` (`sql.sqlite`) schema, incremental state store, and CJK bigram FTS5 queries.
+namespace aglog.db
+
+const SCHEMA_V1: str = """
+CREATE TABLE IF NOT EXISTS indexed_files (
+    path TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    inode INTEGER NOT NULL,
+    byte_offset INTEGER NOT NULL,
+    next_seq INTEGER NOT NULL,
+    last_model TEXT NOT NULL,
+    last_msg_key TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY,
+    harness TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    cwd TEXT NOT NULL DEFAULT '',
+    git_branch TEXT NOT NULL DEFAULT '',
+    title TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    is_subagent INTEGER NOT NULL DEFAULT 0,
+    parent_session_id TEXT NOT NULL DEFAULT '',
+    started_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT '',
+    message_count INTEGER NOT NULL DEFAULT 0,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    content_cjk_bigrams TEXT NOT NULL,
+    timestamp TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    is_sidechain INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT NOT NULL DEFAULT '',
+    UNIQUE(session_id, seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_harness ON sessions(harness);
+CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at);
+CREATE INDEX IF NOT EXISTS idx_sessions_subagent ON sessions(is_subagent);
+CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    content,
+    content_cjk_bigrams,
+    content='messages',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts(rowid, content, content_cjk_bigrams)
+    VALUES (new.id, new.content, new.content_cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, content_cjk_bigrams)
+    VALUES ('delete', old.id, old.content, old.content_cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
+    INSERT INTO messages_fts(messages_fts, rowid, content, content_cjk_bigrams)
+    VALUES ('delete', old.id, old.content, old.content_cjk_bigrams);
+    INSERT INTO messages_fts(rowid, content, content_cjk_bigrams)
+    VALUES (new.id, new.content, new.content_cjk_bigrams);
+END;
+"""
+
+@derive(sql.Row)
+priv struct FileStateRow {
+    path: str,
+    harness: str,
+    session_id: str,
+    mtime_ns: i64,
+    size: i64,
+    inode: i64,
+    byte_offset: i64,
+    next_seq: i64,
+    last_model: str,
+    last_msg_key: str,
+}
+
+@derive(sql.Row)
+priv struct SessionStateRow {
+    cwd: str,
+    git_branch: str,
+    title: str,
+    model: str,
+    is_subagent: i64,
+    parent_session_id: str,
+    started_at: str,
+    updated_at: str,
+    message_count: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+}
+
+/// Apply forward-only schema migrations idempotently.
+pub fn init_schema() needs { sql.Db } fails { sql.Error } {
+    let migrations: Vec<sql.Migration> = [
+        sql.Migration { version: 1, name: "initial_aglog_schema", up: SCHEMA_V1 },
+    ]
+    let _ = sql.migrate(migrations.view_of())?
+}
+
+/// Load persisted incremental state for a single source file path.
+pub fn get_file_state(path: str) -> Option<aglog.domain.FileState> needs { sql.Db } fails { sql.Error } {
+    let row = sql.query_opt<FileStateRow>(
+        "SELECT path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, last_model, last_msg_key FROM indexed_files WHERE path = ?1",
+        [sql.text(path)],
+    )?
+    let .Some(r) = row else {
+        return .None
+    }
+    let harness = aglog.domain.Harness.from_str(r.harness) ?? .Claude
+    .Some(aglog.domain.FileState {
+        path: r.path,
+        harness,
+        session_id: r.session_id,
+        mtime_ns: r.mtime_ns,
+        size: std.num.max(r.size, 0i64).to_u64(),
+        inode: std.num.max(r.inode, 0i64).to_u64(),
+        byte_offset: aglog.domain.clamp_offset(std.num.max(r.byte_offset, 0i64).to_u64()),
+        next_seq: aglog.domain.clamp_seq(std.num.max(r.next_seq, 0i64).to_u64()),
+        last_model: r.last_model,
+        last_msg_key: r.last_msg_key,
+    })
+}
+
+/// Remove all indexed messages, sessions, and file cursors so FTS delete triggers run cleanly.
+pub fn clear_all() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM messages", [])?
+    let _ = sql.exec("DELETE FROM sessions", [])?
+    let _ = sql.exec("DELETE FROM indexed_files", [])?
+}
+
+/// Return the source file path that currently owns `session_id`, if any.
+pub fn session_source_path(session_id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    if session_id.is_empty() {
+        return .None
+    }
+    sql.scalar_opt<str>("SELECT source_path FROM sessions WHERE id = ?1", [sql.text(session_id)])?
+}
+
+/// Remove one indexed file cursor and all messages/session metadata owned by `session_id`.
+pub fn delete_file_and_session(path: str, session_id: str) needs { sql.Db } fails { sql.Error } {
+    if !session_id.is_empty() {
+        let _ = sql.exec("DELETE FROM messages WHERE session_id = ?1", [sql.text(session_id)])?
+        let _ = sql.exec("DELETE FROM sessions WHERE id = ?1", [sql.text(session_id)])?
+    }
+    let _ = sql.exec("DELETE FROM indexed_files WHERE path = ?1", [sql.text(path)])?
+}
+
+/// Insert or replace the incremental cursor row for a source file.
+pub fn upsert_file_state(state: aglog.domain.FileState) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO indexed_files (path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, last_model, last_msg_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        [
+            sql.text(state.path),
+            sql.text(state.harness.as_str()),
+            sql.text(state.session_id),
+            sql.int(state.mtime_ns),
+            sql.int(state.size.to_i64()),
+            sql.int(state.inode.to_i64()),
+            sql.int(state.byte_offset.to_i64()),
+            sql.int(state.next_seq.to_i64()),
+            sql.text(state.last_model),
+            sql.text(state.last_msg_key),
+        ],
+    )?
+}
+
+priv fn pick_non_empty(prev: str, next: Option<str>) -> str {
+    match next {
+        .Some(s) if !s.is_empty() => s.clone(),
+        _ => prev.clone(),
+    }
+}
+
+priv fn pick_earliest(prev: str, next: Option<str>) -> str {
+    match next {
+        .Some(s) if !s.is_empty() && (prev.is_empty() || s < prev) => s.clone(),
+        _ => prev.clone(),
+    }
+}
+
+priv fn pick_latest(prev: str, next: Option<str>) -> str {
+    match next {
+        .Some(s) if !s.is_empty() && (prev.is_empty() || s > prev) => s.clone(),
+        _ => prev.clone(),
+    }
+}
+
+/// Insert or merge session metadata and token counters for one session.
+pub fn apply_session_update(
+    session_id: str,
+    harness: aglog.domain.Harness,
+    source_path: str,
+    patch: aglog.domain.SessionPatch,
+    added_messages: u64,
+) needs { sql.Db } fails { sql.Error } {
+    let existing = sql.query_opt<SessionStateRow>(
+        "SELECT cwd, git_branch, title, model, is_subagent, parent_session_id, started_at, updated_at, message_count, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM sessions WHERE id = ?1",
+        [sql.text(session_id)],
+    )?
+    match existing {
+        .None => {
+            let tok = match patch.token_total_override {
+                .Some(t) => t,
+                .None => patch.token_delta,
+            }
+            let is_sub: i64 = if patch.is_subagent == .Some(true) { 1 } else { 0 }
+            let _ = sql.exec(
+                "INSERT INTO sessions (id, harness, source_path, cwd, git_branch, title, model, is_subagent, parent_session_id, started_at, updated_at, message_count, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                [
+                    sql.text(session_id),
+                    sql.text(harness.as_str()),
+                    sql.text(source_path),
+                    sql.text(patch.cwd ?? ""),
+                    sql.text(patch.git_branch ?? ""),
+                    sql.text(patch.title ?? ""),
+                    sql.text(patch.model ?? ""),
+                    sql.int(is_sub),
+                    sql.text(patch.parent_session_id ?? ""),
+                    sql.text(patch.started_at ?? ""),
+                    sql.text(patch.updated_at ?? ""),
+                    sql.int(added_messages.to_i64()),
+                    sql.int(tok.input_tokens.to_i64()),
+                    sql.int(tok.cache_read_tokens.to_i64()),
+                    sql.int(tok.cache_write_tokens.to_i64()),
+                    sql.int(tok.output_tokens.to_i64()),
+                ],
+            )?
+        }
+        .Some(cur) => {
+            let is_sub: i64 = if cur.is_subagent != 0 || patch.is_subagent == .Some(true) { 1 } else { 0 }
+            let (inp, cr, cw, outp) = match patch.token_total_override {
+                .Some(t) => (
+                    t.input_tokens.to_i64(),
+                    t.cache_read_tokens.to_i64(),
+                    t.cache_write_tokens.to_i64(),
+                    t.output_tokens.to_i64(),
+                ),
+                .None => (
+                    cur.input_tokens.saturating_add(patch.token_delta.input_tokens.to_i64()),
+                    cur.cache_read_tokens.saturating_add(patch.token_delta.cache_read_tokens.to_i64()),
+                    cur.cache_write_tokens.saturating_add(patch.token_delta.cache_write_tokens.to_i64()),
+                    cur.output_tokens.saturating_add(patch.token_delta.output_tokens.to_i64()),
+                ),
+            }
+            let _ = sql.exec(
+                "UPDATE sessions SET source_path = ?2, cwd = ?3, git_branch = ?4, title = ?5, model = ?6, is_subagent = ?7, parent_session_id = ?8, started_at = ?9, updated_at = ?10, message_count = ?11, input_tokens = ?12, cache_read_tokens = ?13, cache_write_tokens = ?14, output_tokens = ?15 WHERE id = ?1",
+                [
+                    sql.text(session_id),
+                    sql.text(source_path),
+                    sql.text(pick_non_empty(cur.cwd, patch.cwd)),
+                    sql.text(pick_non_empty(cur.git_branch, patch.git_branch)),
+                    sql.text(pick_non_empty(cur.title, patch.title)),
+                    sql.text(pick_non_empty(cur.model, patch.model)),
+                    sql.int(is_sub),
+                    sql.text(pick_non_empty(cur.parent_session_id, patch.parent_session_id)),
+                    sql.text(pick_earliest(cur.started_at, patch.started_at)),
+                    sql.text(pick_latest(cur.updated_at, patch.updated_at)),
+                    sql.int(cur.message_count.saturating_add(added_messages.to_i64())),
+                    sql.int(inp),
+                    sql.int(cr),
+                    sql.int(cw),
+                    sql.int(outp),
+                ],
+            )?
+        }
+    }
+}
+
+/// Insert normalized messages starting at `start_seq`, computing CJK bigrams for FTS5.
+pub fn insert_messages(
+    session_id: str,
+    start_seq: u64,
+    msgs: [aglog.domain.ParsedMessage],
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..msgs.len {
+        let m = msgs[i]
+        let seq = start_seq + i
+        let bigrams = aglog.normalize.cjk_bigrams(m.content)
+        let side: i64 = if m.is_sidechain { 1 } else { 0 }
+        let _ = sql.exec(
+            "INSERT INTO messages (session_id, seq, role, content, content_cjk_bigrams, timestamp, model, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, is_sidechain, external_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            [
+                sql.text(session_id),
+                sql.int(seq.to_i64()),
+                sql.text(m.role.as_str()),
+                sql.text(m.content),
+                sql.text(bigrams),
+                sql.text(m.timestamp),
+                sql.text(m.model),
+                sql.int(m.tokens.input_tokens.to_i64()),
+                sql.int(m.tokens.cache_read_tokens.to_i64()),
+                sql.int(m.tokens.cache_write_tokens.to_i64()),
+                sql.int(m.tokens.output_tokens.to_i64()),
+                sql.int(side),
+                sql.text(m.external_id),
+            ],
+        )?
+    }
+}
+
+/// Apply a thread title from Codex `session_index.jsonl` when the session exists.
+pub fn update_codex_title(session_id: str, title: str) needs { sql.Db } fails { sql.Error } {
+    if session_id.is_empty() || title.is_empty() {
+        return
+    }
+    let _ = sql.exec(
+        "UPDATE sessions SET title = ?2 WHERE id = ?1 AND harness = 'codex'",
+        [sql.text(session_id), sql.text(title)],
+    )?
+}

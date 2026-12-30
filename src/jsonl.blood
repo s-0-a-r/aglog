@@ -1,0 +1,114 @@
+/// Streaming offset-tracked JSONL reader and zero-allocation byte helpers.
+namespace aglog.jsonl
+
+const CHUNK_BYTES: u64 = 65_536u64
+
+/// Result of reading one line from `LogReader`.
+@derive(Copy, Eq, Show)
+pub enum LineStatus {
+    Eof,
+    Complete { offset_after: u64 },
+    UnterminatedEof { offset_after: u64 },
+}
+
+/// Linear buffered reader over a single file descriptor starting at an arbitrary byte offset.
+pub linear struct LogReader {
+    priv fd: std.os.Fd,
+    priv file_size: u64,
+    priv read_pos: u64,
+    priv line_offset: u64,
+    priv buf: std.bytes.Bytes,
+    priv buf_start: u64,
+}
+
+pub fn LogReader.open(path: str, start_offset: u64) -> LogReader needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let start = if start_offset <= st.len { start_offset } else { st.len }
+    LogReader {
+        fd: move fd,
+        file_size: st.len,
+        read_pos: start,
+        line_offset: start,
+        buf: std.bytes.Bytes.with_capacity(CHUNK_BYTES),
+        buf_start: 0,
+    }
+}
+
+pub fn LogReader.close(move r: LogReader) needs { std.sys.Fs } {
+    let LogReader { fd, .. } = move r
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Read the next line into reused buffer `out` (without trailing `\n` or `\r\n`).
+pub fn LogReader.next_line(mut r: LogReader, mut out: std.bytes.Bytes) -> LineStatus needs { std.sys.Fs } fails { std.sys.IoError } {
+    out.clear()
+    loop {
+        let avail = r.buf.len()
+        if r.buf_start >= avail {
+            if r.read_pos >= r.file_size {
+                if !out.is_empty() {
+                    if out.byte(out.len() - 1) == 13u8 {
+                        out.truncate(out.len() - 1)
+                    }
+                    return .UnterminatedEof { offset_after: r.line_offset }
+                }
+                return .Eof
+            }
+            r.buf.clear()
+            r.buf_start = 0
+            let rem = r.file_size - r.read_pos
+            let want = if rem < CHUNK_BYTES { rem } else { CHUNK_BYTES }
+            let n = std.sys.Fs.read_at(r.fd, r.read_pos, want, mut r.buf)?
+            if n == 0 || r.buf.is_empty() {
+                r.read_pos = r.file_size
+                continue
+            }
+            r.read_pos += r.buf.len()
+            continue
+        }
+        let view = r.buf.view_of()
+        let found: Option<u64> = .None
+        for i in r.buf_start..avail {
+            if view[i] == 10u8 {
+                found = .Some(i)
+                break
+            }
+        }
+        match found {
+            .Some(nl) => {
+                if nl > r.buf_start {
+                    out.push_bytes(r.buf.view_range(r.buf_start, nl))
+                }
+                let consumed = (nl - r.buf_start) + 1
+                r.line_offset += consumed
+                r.buf_start = nl + 1
+                if !out.is_empty() && out.byte(out.len() - 1) == 13u8 {
+                    out.truncate(out.len() - 1)
+                }
+                return .Complete { offset_after: r.line_offset }
+            }
+            .None => {
+                out.push_bytes(r.buf.view_range(r.buf_start, avail))
+                r.line_offset += avail - r.buf_start
+                r.buf_start = avail
+            }
+        }
+    }
+}
+
+/// Zero-allocation exact byte equality against an ASCII/UTF-8 string literal.
+@inline
+pub fn bytes_eq(a: [u8], b: str) -> bool {
+    let bb: [u8] = b
+    if a.len != bb.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != bb[i] {
+            return false
+        }
+    }
+    true
+}

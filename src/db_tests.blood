@@ -1,0 +1,153 @@
+/// Offline tests for `aglog.db` (FTS5 + CJK bigrams) and `aglog.discover`.
+namespace aglog.db
+
+/// Search hit returned by `search_messages`.
+@derive(sql.Row, Eq, Show)
+pub struct SearchHit {
+    pub message_id: i64,
+    pub session_id: str,
+    pub harness: str,
+    pub role: str,
+    pub content: str,
+    pub is_subagent: i64,
+}
+
+/// Deterministic session snapshot used by verification tests.
+@derive(sql.Row, Eq, Show)
+pub struct SessionSnapshot {
+    pub id: str,
+    pub harness: str,
+    pub cwd: str,
+    pub git_branch: str,
+    pub title: str,
+    pub model: str,
+    pub is_subagent: i64,
+    pub parent_session_id: str,
+    pub message_count: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// Deterministic message snapshot used by verification tests.
+@derive(sql.Row, Eq, Show)
+pub struct MessageSnapshot {
+    pub session_id: str,
+    pub seq: i64,
+    pub role: str,
+    pub content: str,
+    pub model: str,
+    pub is_sidechain: i64,
+}
+
+/// Full-text search across indexed messages using `unicode61` and CJK bigrams.
+pub fn search_messages(
+    query: str,
+    include_subagents: bool,
+    limit: u64,
+) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
+    let .Some(fts_query) = aglog.normalize.build_fts_query(query) else {
+        return []
+    }
+    let lim = if limit == 0 { 20i64 } else { limit.to_i64() }
+    if include_subagents {
+        sql.query_as<SearchHit>(
+            "SELECT m.id AS message_id, m.session_id, s.harness, m.role, m.content, s.is_subagent FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?1 ORDER BY m.id DESC LIMIT ?2",
+            [sql.text(fts_query), sql.int(lim)],
+        )?
+    } else {
+        sql.query_as<SearchHit>(
+            "SELECT m.id AS message_id, m.session_id, s.harness, m.role, m.content, s.is_subagent FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?1 AND s.is_subagent = 0 ORDER BY m.id DESC LIMIT ?2",
+            [sql.text(fts_query), sql.int(lim)],
+        )?
+    }
+}
+
+/// Return all sessions ordered deterministically by ID.
+pub fn dump_sessions() -> Vec<SessionSnapshot> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<SessionSnapshot>(
+        "SELECT id, harness, cwd, git_branch, title, model, is_subagent, parent_session_id, message_count, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM sessions ORDER BY id ASC",
+        [],
+    )?
+}
+
+/// Return all messages ordered deterministically by `(session_id, seq)`.
+pub fn dump_messages() -> Vec<MessageSnapshot> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<MessageSnapshot>(
+        "SELECT session_id, seq, role, content, model, is_sidechain FROM messages ORDER BY session_id ASC, seq ASC",
+        [],
+    )?
+}
+
+test "init_schema is idempotent and FTS5 searches Japanese, English, mixed queries, and deletes cleanly" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        init_schema()?
+
+        apply_session_update("s1", .Claude, "/p/s1.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some("/repo"),
+            model: .Some("claude-opus"),
+        }, 2)?
+        insert_messages("s1", 0, [
+            aglog.domain.ParsedMessage { role: .User, content: "JSONLパーサーの設計と鍵管理" },
+            aglog.domain.ParsedMessage { role: .Assistant, content: "bsqliteでincrementalな増分検索を実装します。" },
+        ])?
+
+        apply_session_update("s2", .Codex, "/p/s2.jsonl", aglog.domain.SessionPatch {
+            is_subagent: .Some(true),
+            parent_session_id: .Some("s1"),
+        }, 1)?
+        insert_messages("s2", 0, [
+            aglog.domain.ParsedMessage { role: .User, content: "subagentの増分テスト秘密鍵", is_sidechain: true },
+        ])?
+
+        assert search_messages("鍵", false, 10)?.len() == 1
+        assert search_messages("鍵", true, 10)?.len() == 2
+        assert search_messages("増分", false, 10)?.len() == 1
+        assert search_messages("パーサー", false, 10)?.len() == 1
+        assert search_messages("bsqlite 増分", false, 10)?.len() == 1
+        assert search_messages("increm", false, 10)?.len() == 1
+        assert search_messages("存在しない語句", true, 10)?.is_empty()
+
+        delete_file_and_session("/p/s2.jsonl", "s2")?
+        assert search_messages("秘密鍵", true, 10)?.is_empty()
+        assert search_messages("鍵", true, 10)?.len() == 1
+
+        clear_all()?
+        assert search_messages("増分", true, 10)?.is_empty()
+        assert dump_sessions()?.is_empty()
+        assert dump_messages()?.is_empty()
+    }
+}
+
+test "discover_files walks all four harnesses, ignores missing dirs, and honors env overrides" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Fs.make_dir_all("/h/.claude/projects/proj/sess-1/subagents")?
+        std.sys.Fs.make_dir_all("/h/.codex/sessions/2026/12/30")?
+        std.sys.Fs.make_dir_all("/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs")?
+        std.sys.Fs.make_dir_all("/custom-t3/p1/antigravity-acp/brain/c2/.system_generated/logs")?
+
+        std.sys.write_text("/h/.claude/projects/proj/sess-1.jsonl", "")?
+        std.sys.write_text("/h/.claude/projects/proj/sess-1/subagents/agent-1.jsonl", "")?
+        std.sys.write_text("/h/.claude/projects/proj/notes.txt", "")?
+        std.sys.write_text("/h/.codex/sessions/2026/12/30/rollout-1.jsonl", "")?
+        std.sys.write_text("/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl", "")?
+        std.sys.write_text("/custom-t3/p1/antigravity-acp/brain/c2/.system_generated/logs/transcript.jsonl", "")?
+
+        std.sys.Env.Test.set("HOME", "/h")
+        std.sys.Env.Test.set("AGLOG_AGY_T3_DIR", "/custom-t3")
+        let cfg = aglog.discover.SourceConfig.resolve(.{})
+        let files = aglog.discover.discover_files(cfg)
+        assert files.len() == 5
+        assert files[0].harness == .AgyT3
+        assert files[1].harness == .Claude
+        assert files[2].harness == .Claude
+        assert files[3].harness == .Codex
+        assert files[4].harness == .Agy
+
+        std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
+        assert aglog.discover.default_db_path(.None) == .Some("/xdg/aglog/index.db")
+        assert aglog.discover.default_db_path(.Some("/override.db")) == .Some("/override.db")
+    }
+}

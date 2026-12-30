@@ -1,0 +1,184 @@
+/// Unit tests and zero-allocation `@budget` guards for all three JSONL parser families.
+namespace aglog.parser.tests
+
+@budget(max_heap_allocs: 0)
+priv fn budget_claude_skip(line: [u8], path: str, mut state: aglog.parser.claude.ParserState) -> bool fails { std.json.Bad } {
+    aglog.parser.claude.parse_line(line, path, mut state)? is .Skip
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_codex_skip(line: [u8], path: str, mut state: aglog.parser.codex.ParserState) -> bool fails { std.json.Bad } {
+    aglog.parser.codex.parse_line(line, path, mut state)? is .Skip
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_agy_skip(line: [u8], path: str) -> bool fails { std.json.Bad } {
+    aglog.parser.agy.parse_line(line, path)? is .Skip
+}
+
+test "claude skip paths allocate zero heap bytes" {
+    let state = aglog.parser.claude.ParserState { last_assistant_msg_id: "msg_dup" }
+    let p = "/u/.claude/projects/proj/s1.jsonl"
+    assert budget_claude_skip(b"{\"type\":\"api-request-blob\",\"sessionId\":\"s1\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"huge\"}]}}", p, mut state)?
+    assert budget_claude_skip(b"{\"type\":\"file-history-snapshot\",\"snapshot\":{\"files\":{}}}", p, mut state)?
+    assert budget_claude_skip(b"{\"type\":\"attachment\",\"attachment\":{\"stdout\":\"lots of bytes\"}}", p, mut state)?
+    assert budget_claude_skip(b"{\"type\":\"assistant\",\"message\":{\"id\":\"msg_dup\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"secret\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}", p, mut state)?
+    assert budget_claude_skip(b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"huge stdout\"}]}}", p, mut state)?
+}
+
+test "codex skip paths allocate zero heap bytes" {
+    let state = aglog.parser.codex.ParserState { current_model: "gpt-6" }
+    let p = "/u/.codex/sessions/2026/12/30/rollout-2026-12-30T00-00-00-s1.jsonl"
+    assert budget_codex_skip(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"output\":\"huge stdout\"}}", p, mut state)?
+    assert budget_codex_skip(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"reasoning\",\"summary\":[]}}", p, mut state)?
+    assert budget_codex_skip(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"sys\"}]}}", p, mut state)?
+    assert budget_codex_skip(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"stdout\":\"huge\"}}}", p, mut state)?
+    assert budget_codex_skip(b"{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":5}}}", p, mut state)?
+}
+
+test "agy skip paths allocate zero heap bytes" {
+    let p = "/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
+    assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"huge tool stdout blob\"}", p)?
+    assert budget_agy_skip(b"{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"later message\"}", p)?
+}
+
+test "claude parses user, title, assistant token dedup, and subagent session isolation" {
+    let state = aglog.parser.claude.ParserState {}
+    let path = "/u/.claude/projects/p1/sess-1/subagents/agent-a1.jsonl"
+
+    let ev_title = aglog.parser.claude.parse_line(
+        b"{\"type\":\"ai-title\",\"sessionId\":\"sess-1\",\"aiTitle\":\"Search feature\"}",
+        "/u/.claude/projects/p1/sess-1.jsonl",
+        mut state,
+    )?
+    assert ev_title is .SessionMeta(m) && m.title == .Some("Search feature") && m.is_subagent is .None
+
+    let ev_u = aglog.parser.claude.parse_line(
+        b"{\"type\":\"user\",\"sessionId\":\"sess-1\",\"agentId\":\"a1\",\"cwd\":\"/repo\",\"gitBranch\":\"main\",\"isSidechain\":true,\"timestamp\":\"2026-12-30T01:00:00Z\",\"uuid\":\"u1\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<system-reminder>x</system-reminder>find bug\"}]}}",
+        path,
+        mut state,
+    )?
+    let .Message { msg: umsg, meta: umeta } = ev_u else { assert false; return }
+    assert umsg.role == .User
+    assert umsg.content == "find bug"
+    assert umsg.is_sidechain
+    assert umeta.session_id == .Some("sess-1:agent:a1")
+    assert umeta.parent_session_id == .Some("sess-1")
+    assert umeta.is_subagent == .Some(true)
+
+    let ev_a1 = aglog.parser.claude.parse_line(
+        b"{\"type\":\"assistant\",\"sessionId\":\"sess-1\",\"timestamp\":\"2026-12-30T01:00:01Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":3,\"output_tokens\":5}}}",
+        "/u/.claude/projects/p1/sess-1.jsonl",
+        mut state,
+    )?
+    let .SessionMeta(m1) = ev_a1 else { assert false; return }
+    assert m1.token_delta.input_tokens == 10
+    assert m1.token_delta.output_tokens == 5
+    assert state.last_assistant_msg_id == "m1"
+
+    let ev_a2 = aglog.parser.claude.parse_line(
+        b"{\"type\":\"assistant\",\"sessionId\":\"sess-1\",\"timestamp\":\"2026-12-30T01:00:02Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"Done.\"}],\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":3,\"output_tokens\":5}}}",
+        "/u/.claude/projects/p1/sess-1.jsonl",
+        mut state,
+    )?
+    let .Message { msg: amsg, meta: ameta } = ev_a2 else { assert false; return }
+    assert amsg.content == "Done."
+    assert ameta.token_delta.is_zero()
+}
+
+test "codex parses meta, subagent spawn, turn context, messages, token_count, and index" {
+    let state = aglog.parser.codex.ParserState {}
+    let path = "/u/.codex/sessions/2026/12/30/rollout-2026-12-30T02-00-00-child-1.jsonl"
+    let ev_meta = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-30T02:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"child-1\",\"cwd\":\"/app\",\"git\":{\"branch\":\"feat\"},\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"parent-1\"}}}}}",
+        path,
+        mut state,
+    )?
+    let .SessionMeta(meta) = ev_meta else { assert false; return }
+    assert meta.session_id == .Some("child-1")
+    assert meta.cwd == .Some("/app")
+    assert meta.git_branch == .Some("feat")
+    assert meta.is_subagent == .Some(true)
+    assert meta.parent_session_id == .Some("parent-1")
+
+    let ev_tc = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-30T02:00:01Z\",\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.2-sol\",\"cwd\":\"/app\"}}",
+        path,
+        mut state,
+    )?
+    assert ev_tc is .SessionMeta(_)
+    assert state.current_model == "gpt-6.2-sol"
+
+    let u_line: [u8] = "{\"timestamp\":\"2026-12-30T02:00:02Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"UserMessage\",\"id\":\"um1\",\"content\":[{\"type\":\"text\",\"text\":\"こんにちは\"}]}}}"
+    let ev_u = aglog.parser.codex.parse_line(u_line, path, mut state)?
+    let .Message { msg: umsg, .. } = ev_u else { assert false; return }
+    assert umsg.role == .User && umsg.content == "こんにちは"
+
+    let a_line: [u8] = "{\"timestamp\":\"2026-12-30T02:00:03Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"id\":\"am1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"了解しました\"}]}}"
+    let ev_a = aglog.parser.codex.parse_line(a_line, path, mut state)?
+    let .Message { msg: amsg, .. } = ev_a else { assert false; return }
+    assert amsg.role == .Assistant && amsg.content == "了解しました" && amsg.model == "gpt-6.2-sol"
+
+    let ev_tok = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-30T02:00:04Z\",\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":100,\"cached_input_tokens\":40,\"cache_write_input_tokens\":5,\"output_tokens\":25}}}}",
+        path,
+        mut state,
+    )?
+    let .SessionMeta(tm) = ev_tok else { assert false; return }
+    assert tm.token_total_override == .Some(aglog.domain.TokenUsage {
+        input_tokens: 100,
+        cache_read_tokens: 40,
+        cache_write_tokens: 5,
+        output_tokens: 25,
+    })
+
+    let idx = aglog.parser.codex.parse_index_line(b"{\"id\":\"s1\",\"thread_name\":\"Fix parser\",\"updated_at\":\"2026-12-30T03:00:00Z\"}")?
+    assert idx is .Some(e) && e.session_id == "s1" && e.thread_name == "Fix parser"
+
+    assert aglog.parser.codex.session_id_for_path("/u/.codex/sessions/2026/12/30/rollout-2026-12-30T02-00-00-tid1.jsonl", "tid1") == "tid1"
+    assert aglog.parser.codex.session_id_for_path("/u/.codex/sessions/2026/12/30/rollout-2026-12-30T02-00-00-tid1_rid2.jsonl", "tid1") == "tid1_rid2"
+}
+
+test "SessionPatch merge preserves first session_id and parent_session_id" {
+    let acc = aglog.domain.SessionPatch {}
+    acc.merge(aglog.domain.SessionPatch {
+        session_id: .Some("child-1"),
+        parent_session_id: .Some("parent-1"),
+        is_subagent: .Some(true),
+    })
+    acc.merge(aglog.domain.SessionPatch {
+        session_id: .Some("parent-1"),
+        parent_session_id: .Some("grandparent-0"),
+    })
+    assert acc.session_id == .Some("child-1")
+    assert acc.parent_session_id == .Some("parent-1")
+    assert acc.is_subagent == .Some(true)
+}
+
+test "agy extracts conv id, strips wrappers, tracks planner tokens, and detects step-0 subagent" {
+    let p = "/u/.t3/userdata/providers/antigravity/abc/antigravity-acp/brain/conv-42/.system_generated/logs/transcript.jsonl"
+    let sub = aglog.parser.agy.parse_line(
+        b"{\"step_index\":0,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"created_at\":\"2026-12-30T04:00:00Z\",\"content\":\"sender=parent-99 priority=HIGH\"}",
+        p,
+    )?
+    let .SessionMeta(sm) = sub else { assert false; return }
+    assert sm.session_id == .Some("conv-42")
+    assert sm.is_subagent == .Some(true)
+    assert sm.parent_session_id == .Some("parent-99")
+
+    let u_line: [u8] = "{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"created_at\":\"2026-12-30T04:00:01Z\",\"content\":\"<t3_code_instructions>hdr</t3_code_instructions><USER_REQUEST>\\n増分検索を設計\\n</USER_REQUEST><ADDITIONAL_METADATA>meta</ADDITIONAL_METADATA>\"}"
+    let ev_u = aglog.parser.agy.parse_line(u_line, p)?
+    let .Message { msg: umsg, meta: umeta } = ev_u else { assert false; return }
+    assert umsg.role == .User && umsg.content == "増分検索を設計"
+    assert umeta.session_id == .Some("conv-42")
+    assert umeta.is_subagent is .None
+
+    let a_line: [u8] = "{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-30T04:00:02Z\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":1000,\"cache_read_tokens\":500,\"output_tokens\":80,\"thinking\":\"hidden\",\"content\":\"設計します\"}"
+    let ev_a = aglog.parser.agy.parse_line(a_line, p)?
+    let .Message { msg: amsg, meta: ameta } = ev_a else { assert false; return }
+    assert amsg.role == .Assistant && amsg.content == "設計します" && amsg.model == "gemini-4-neon-high"
+    assert ameta.token_delta.input_tokens == 1000
+    assert ameta.token_delta.cache_read_tokens == 500
+    assert ameta.token_delta.output_tokens == 80
+    assert aglog.parser.agy.conversation_id_from_path("/custom/agy/c1/.system_generated/logs/transcript.jsonl") == "c1"
+}

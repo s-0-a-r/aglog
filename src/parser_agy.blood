@@ -1,0 +1,200 @@
+/// Fast-skip JSONL parser for Antigravity CLI and T3 Code Antigravity transcripts.
+namespace aglog.parser.agy
+
+/// Line-level classification used to skip `GENERIC` tool outputs without allocating.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Skip,
+    UserInput,
+    PlannerResponse,
+    Step0SystemMessage,
+}
+
+/// Extract `<conversation_id>` from `.../brain/<conv_id>/.system_generated/logs/transcript.jsonl`.
+pub fn conversation_id_from_path(path: str) -> str {
+    let n = path.len()
+    if std.text.find_sub_in(path, 0, n, "/brain/") is .Some(marker) {
+        let start = marker + 7
+        if start < n {
+            match std.text.find_sub_in(path, start, n, "/") {
+                .Some(end) if end > start => return path[start..end].clone(),
+                .None => return path[start..n].clone(),
+                _ => (),
+            }
+        }
+    }
+    let bs: [u8] = path
+    if std.text.find_sub_in(path, 0, n, "/.system_generated/") is .Some(marker) {
+        let start: u64 = 0
+        for i in 0..marker {
+            if bs[i] == 47u8 {
+                start = i + 1
+            }
+        }
+        if marker > start {
+            return path[start..marker].clone()
+        }
+    }
+    let start: u64 = 0
+    for i in 0..bs.len {
+        if bs[i] == 47u8 {
+            start = i + 1
+        }
+    }
+    let end = bs.len
+    if path.ends_with(".jsonl") && end >= start + 6 {
+        end -= 6
+    }
+    if end > start {
+        path[start..end].clone()
+    } else {
+        "unknown"
+    }
+}
+
+priv fn is_sender_id_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 45u8
+        || b == 95u8
+}
+
+priv fn parse_sender_id(content: str) -> Option<str> {
+    let n = content.len()
+    let .Some(at) = std.text.find_sub_in(content, 0, n, "sender=") else {
+        return .None
+    }
+    let start = at + 7
+    let bs: [u8] = content
+    let end = start
+    while end < n && is_sender_id_byte(bs[end]) {
+        end += 1
+    }
+    if end > start {
+        .Some(content[start..end].clone())
+    } else {
+        .None
+    }
+}
+
+/// Classify an Antigravity JSONL line with zero heap allocations.
+pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let saw_step_index = false
+    let step_is_zero = false
+    let saw_system = false
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("step_index") {
+            saw_step_index = true
+            if f.value.kind()? is .Number {
+                step_is_zero = (f.value.as_u64()? == 0)
+            }
+            if saw_system {
+                return if step_is_zero { .Step0SystemMessage } else { .Skip }
+            }
+        } else if f.key_eq("type") {
+            if !(f.value.kind()? is .Str) {
+                return .Skip
+            }
+            let raw = f.value.as_str_raw()?
+            if aglog.jsonl.bytes_eq(raw, "USER_INPUT") {
+                return .UserInput
+            } else if aglog.jsonl.bytes_eq(raw, "PLANNER_RESPONSE") {
+                return .PlannerResponse
+            } else if aglog.jsonl.bytes_eq(raw, "SYSTEM_MESSAGE") {
+                if saw_step_index {
+                    return if step_is_zero { .Step0SystemMessage } else { .Skip }
+                }
+                saw_system = true
+            } else {
+                return .Skip
+            }
+        }
+    }
+    .Skip
+}
+
+/// Parse one Antigravity CLI or T3 Code Antigravity transcript JSONL line.
+pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.json.Bad } {
+    let kind = classify(line)?
+    match kind {
+        .Skip => .Skip,
+        .Step0SystemMessage => {
+            let root = std.json.Cursor.new(line)
+            let sid = conversation_id_from_path(path)
+            let ts = root.opt_str("created_at")? ?? ""
+            let content = root.opt_str("content")? ?? ""
+            let parent = parse_sender_id(content)
+            .SessionMeta(aglog.domain.SessionPatch {
+                session_id: .Some(sid),
+                is_subagent: .Some(true),
+                parent_session_id: parent,
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts) },
+            })
+        }
+        .UserInput => {
+            let root = std.json.Cursor.new(line)
+            let sid = conversation_id_from_path(path)
+            let ts = root.opt_str("created_at")? ?? ""
+            let src = root.opt_str("source")? ?? ""
+            let is_sub = !src.is_empty() && src != "USER_EXPLICIT"
+            let raw = root.opt_str("content")? ?? ""
+            let text = aglog.normalize.strip_wrappers(raw)
+            let meta = aglog.domain.SessionPatch {
+                session_id: .Some(sid),
+                is_subagent: if is_sub { .Some(true) } else { .None },
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            if text.is_empty() {
+                .SessionMeta(meta)
+            } else {
+                .Message {
+                    msg: aglog.domain.ParsedMessage {
+                        role: .User,
+                        content: text,
+                        timestamp: ts,
+                        is_sidechain: is_sub,
+                    },
+                    meta,
+                }
+            }
+        }
+        .PlannerResponse => {
+            let root = std.json.Cursor.new(line)
+            let sid = conversation_id_from_path(path)
+            let ts = root.opt_str("created_at")? ?? ""
+            let model = root.opt_str("model")? ?? ""
+            let tokens = aglog.domain.TokenUsage {
+                input_tokens: aglog.domain.clamp_tokens(root.u64_or("input_tokens", 0)?),
+                cache_read_tokens: aglog.domain.clamp_tokens(root.u64_or("cache_read_tokens", 0)?),
+                output_tokens: aglog.domain.clamp_tokens(root.u64_or("output_tokens", 0)?),
+            }
+            let raw = root.opt_str("content")? ?? ""
+            let text = if raw.is_empty() { "" } else { aglog.normalize.strip_wrappers(raw) }
+            let meta = aglog.domain.SessionPatch {
+                session_id: .Some(sid),
+                model: if model.is_empty() { .None } else { .Some(model.clone()) },
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                token_delta: tokens,
+            }
+            if text.is_empty() {
+                .SessionMeta(meta)
+            } else {
+                .Message {
+                    msg: aglog.domain.ParsedMessage {
+                        role: .Assistant,
+                        content: text,
+                        timestamp: ts,
+                        model,
+                        tokens,
+                    },
+                    meta,
+                }
+            }
+        }
+    }
+}

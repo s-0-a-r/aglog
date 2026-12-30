@@ -1,0 +1,165 @@
+/// Source discovery and cache path resolution using `std.sys.Fs` and `std.sys.Env`.
+namespace aglog.discover
+
+/// Optional directory/file overrides for log discovery.
+@derive(Eq, Show)
+pub struct SourceConfig {
+    pub claude_dir: Option<str> = .None,
+    pub codex_dir: Option<str> = .None,
+    pub codex_index_path: Option<str> = .None,
+    pub agy_dir: Option<str> = .None,
+    pub agy_t3_dir: Option<str> = .None,
+}
+
+priv fn non_empty_opt(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) if !s.is_empty() => .Some(s.clone()),
+        _ => .None,
+    }
+}
+
+priv fn resolve_path(
+    explicit: Option<str>,
+    env_name: str,
+    home: Option<str>,
+    rel_from_home: str,
+) -> Option<str> needs { std.sys.Env } {
+    if non_empty_opt(explicit) is .Some(v) {
+        return .Some(v)
+    }
+    if non_empty_opt(std.sys.Env.var(env_name)) is .Some(v) {
+        return .Some(v)
+    }
+    match home {
+        .Some(h) if !h.is_empty() => .Some(std.path.join(h, rel_from_home)),
+        _ => .None,
+    }
+}
+
+/// Resolve each source path: explicit override, then env var, then standard `$HOME` path.
+pub fn SourceConfig.resolve(overrides: SourceConfig) -> SourceConfig needs { std.sys.Env } {
+    let home = non_empty_opt(std.sys.Env.var("HOME"))
+    SourceConfig {
+        claude_dir: resolve_path(overrides.claude_dir, "AGLOG_CLAUDE_DIR", home, ".claude/projects"),
+        codex_dir: resolve_path(overrides.codex_dir, "AGLOG_CODEX_DIR", home, ".codex/sessions"),
+        codex_index_path: resolve_path(overrides.codex_index_path, "AGLOG_CODEX_INDEX", home, ".codex/session_index.jsonl"),
+        agy_dir: resolve_path(overrides.agy_dir, "AGLOG_AGY_DIR", home, ".gemini/antigravity-cli/brain"),
+        agy_t3_dir: resolve_path(overrides.agy_t3_dir, "AGLOG_AGY_T3_DIR", home, ".t3/userdata/providers/antigravity"),
+    }
+}
+
+/// Resolve the SQLite index path: override, `AGLOG_DB_PATH`, `$XDG_CACHE_HOME/aglog/index.db`, or `$HOME/.cache/aglog/index.db`.
+pub fn default_db_path(override_path: Option<str>) -> Option<str> needs { std.sys.Env } {
+    if non_empty_opt(override_path) is .Some(v) {
+        return .Some(v)
+    }
+    if non_empty_opt(std.sys.Env.var("AGLOG_DB_PATH")) is .Some(v) {
+        return .Some(v)
+    }
+    if non_empty_opt(std.sys.Env.var("XDG_CACHE_HOME")) is .Some(xdg) {
+        return .Some(std.path.join(xdg, "aglog/index.db"))
+    }
+    match non_empty_opt(std.sys.Env.var("HOME")) {
+        .Some(h) => .Some(std.path.join(h, ".cache/aglog/index.db")),
+        .None => .None,
+    }
+}
+
+priv fn list_quiet(dir: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } {
+    std.sys.Fs.list(dir) ?? []
+}
+
+priv fn push_if_file(
+    harness: aglog.domain.Harness,
+    path: str,
+    mut out: Vec<aglog.domain.SourceFile>,
+) needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.stat(path)) else {
+        return
+    }
+    if !(st.kind is .File) {
+        return
+    }
+    out.push(aglog.domain.SourceFile {
+        harness,
+        path: path.clone(),
+        mtime_ns: st.modified.ns,
+        size: st.len,
+        inode: st.inode,
+    })
+}
+
+priv fn discover_claude(root: str, mut out: Vec<aglog.domain.SourceFile>) needs { std.sys.Fs } {
+    for proj in list_quiet(root) {
+        if !(proj.kind is .Dir) {
+            continue
+        }
+        let proj_dir = std.path.join(root, proj.name)
+        for entry in list_quiet(proj_dir) {
+            let full = std.path.join(proj_dir, entry.name)
+            if entry.kind is .File && entry.name.ends_with(".jsonl") && entry.name != "session_index.jsonl" {
+                push_if_file(.Claude, full, mut out)
+            } else if entry.kind is .Dir {
+                let sub_dir = std.path.join(full, "subagents")
+                for sub in list_quiet(sub_dir) {
+                    if sub.kind is .File && sub.name.ends_with(".jsonl") {
+                        push_if_file(.Claude, std.path.join(sub_dir, sub.name), mut out)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn discover_codex_walk(dir: str, depth: u64, mut out: Vec<aglog.domain.SourceFile>) needs { std.sys.Fs } {
+    if depth > 6 {
+        return
+    }
+    for entry in list_quiet(dir) {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .File && entry.name.ends_with(".jsonl") && entry.name != "session_index.jsonl" {
+            push_if_file(.Codex, full, mut out)
+        } else if entry.kind is .Dir {
+            discover_codex_walk(full, depth + 1, mut out)
+        }
+    }
+}
+
+priv fn discover_agy_brain(brain_dir: str, harness: aglog.domain.Harness, mut out: Vec<aglog.domain.SourceFile>) needs { std.sys.Fs } {
+    for conv in list_quiet(brain_dir) {
+        if !(conv.kind is .Dir) {
+            continue
+        }
+        let transcript = std.path.join(std.path.join(brain_dir, conv.name), ".system_generated/logs/transcript.jsonl")
+        push_if_file(harness, transcript, mut out)
+    }
+}
+
+priv fn discover_agy_t3(root: str, mut out: Vec<aglog.domain.SourceFile>) needs { std.sys.Fs } {
+    for prov in list_quiet(root) {
+        if !(prov.kind is .Dir) {
+            continue
+        }
+        let brain = std.path.join(std.path.join(root, prov.name), "antigravity-acp/brain")
+        discover_agy_brain(brain, .AgyT3, mut out)
+    }
+}
+
+/// Discover JSONL source files under configured roots in deterministic path order.
+pub fn discover_files(cfg: SourceConfig) -> Vec<aglog.domain.SourceFile> needs { std.sys.Fs } {
+    let out: Vec<aglog.domain.SourceFile> = []
+    if cfg.claude_dir is .Some(dir) {
+        discover_claude(dir, mut out)
+    }
+    if cfg.codex_dir is .Some(dir) {
+        discover_codex_walk(dir, 0, mut out)
+    }
+    if cfg.agy_dir is .Some(dir) {
+        discover_agy_brain(dir, .Agy, mut out)
+    }
+    if cfg.agy_t3_dir is .Some(dir) {
+        discover_agy_t3(dir, mut out)
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}

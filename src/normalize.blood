@@ -1,0 +1,183 @@
+/// Text normalization, wrapper-tag stripping, and pure-Blood CJK bigram FTS5 helpers.
+namespace aglog.normalize
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn trim_ascii_ws(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let lo: u64 = 0
+    while lo < n && is_ascii_ws(bs[lo]) {
+        lo += 1
+    }
+    let hi: u64 = n
+    while hi > lo && is_ascii_ws(bs[hi - 1]) {
+        hi -= 1
+    }
+    if lo == 0 && hi == n {
+        s.clone()
+    } else {
+        s[lo..hi].clone()
+    }
+}
+
+priv fn extract_tag_inner(s: str, open_tag: str, close_tag: str) -> Option<str> {
+    let n = s.len()
+    let .Some(open_at) = std.text.find_sub_in(s, 0, n, open_tag) else {
+        return .None
+    }
+    let inner_start = open_at + open_tag.len()
+    let .Some(close_at) = std.text.find_sub_in(s, inner_start, n, close_tag) else {
+        return .None
+    }
+    .Some(s[inner_start..close_at].clone())
+}
+
+priv fn strip_tag_block(move s: str, open_tag: str, close_tag: str) -> str {
+    let n = s.len()
+    if std.text.find_sub_in(s, 0, n, open_tag) is .None {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let pos: u64 = 0
+    while pos < n {
+        match std.text.find_sub_in(s, pos, n, open_tag) {
+            .None => {
+                out.push_str_range(s, pos, n - pos)
+                pos = n
+            }
+            .Some(open_at) => {
+                let search_from = open_at + open_tag.len()
+                match std.text.find_sub_in(s, search_from, n, close_tag) {
+                    .None => {
+                        out.push_str_range(s, pos, n - pos)
+                        pos = n
+                    }
+                    .Some(close_at) => {
+                        out.push_str_range(s, pos, open_at - pos)
+                        pos = close_at + close_tag.len()
+                    }
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Strip harness wrapper tags and extract inner `<USER_REQUEST>` text when present.
+pub fn strip_wrappers(raw: str) -> str {
+    let cur = match extract_tag_inner(raw, "<USER_REQUEST>", "</USER_REQUEST>") {
+        .Some(inner) => move inner,
+        .None => raw.clone(),
+    }
+    cur = strip_tag_block(move cur, "<t3_code_instructions>", "</t3_code_instructions>")
+    cur = strip_tag_block(move cur, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>")
+    cur = strip_tag_block(move cur, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>")
+    cur = strip_tag_block(move cur, "<system-reminder>", "</system-reminder>")
+    cur = strip_tag_block(move cur, "<local-command-caveat>", "</local-command-caveat>")
+    cur = strip_tag_block(move cur, "<environment_context>", "</environment_context>")
+    trim_ascii_ws(cur)
+}
+
+/// Returns true for CJK, Kana, and Hangul word characters (excluding CJK punctuation).
+pub fn is_cjk_codepoint(cp: u32) -> bool {
+    (cp >= 0x3040u32 && cp <= 0x309Fu32)
+        || (cp >= 0x30A0u32 && cp <= 0x30FFu32)
+        || (cp >= 0x31F0u32 && cp <= 0x31FFu32)
+        || (cp >= 0xFF65u32 && cp <= 0xFF9Fu32)
+        || (cp >= 0x3400u32 && cp <= 0x4DBFu32)
+        || (cp >= 0x4E00u32 && cp <= 0x9FFFu32)
+        || (cp >= 0xF900u32 && cp <= 0xFAFFu32)
+        || (cp >= 0x20000u32 && cp <= 0x2FA1Fu32)
+        || (cp >= 0xAC00u32 && cp <= 0xD7AFu32)
+        || cp == 0x3005u32
+        || cp == 0x30FCu32
+        || cp == 0x309Du32
+        || cp == 0x309Eu32
+        || cp == 0x30FDu32
+        || cp == 0x30FEu32
+}
+
+priv fn flush_index_cjk_run(mut out: std.bytes.Bytes, run: [u32]) {
+    let n = run.len
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        if !out.is_empty() {
+            out.push_byte(32u8)
+        }
+        let _ = out.push_scalar(run[0])
+        return
+    }
+    for i in 0..(n - 1) {
+        if !out.is_empty() {
+            out.push_byte(32u8)
+        }
+        let _ = out.push_scalar(run[i])
+        let _ = out.push_scalar(run[i + 1])
+    }
+    // Emit trailing unigram so 1-char prefix queries match the end of any CJK word too.
+    out.push_byte(32u8)
+    let _ = out.push_scalar(run[n - 1])
+}
+
+priv fn flush_index_word_run(mut out: std.bytes.Bytes, run: [u32]) {
+    if run.is_empty() {
+        return
+    }
+    if !out.is_empty() {
+        out.push_byte(32u8)
+    }
+    for cp in run {
+        let _ = out.push_scalar(cp)
+    }
+}
+
+/// Expand contiguous CJK runs into bigrams (plus unigram for 1-char/tail) and separate CJK-adjacent non-CJK words.
+pub fn cjk_bigrams(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let cjk_run: Vec<u32> = []
+    let word_run: Vec<u32> = []
+    let word_after_cjk = false
+    for ch in text.chars() {
+        let cp: u32 = ch
+        if is_cjk_codepoint(cp) {
+            if !word_run.is_empty() {
+                // `unicode61` glues Latin/digit runs to adjacent CJK characters without spaces.
+                flush_index_word_run(mut out, word_run.view_of())
+                word_run.clear()
+                word_after_cjk = false
+            }
+            cjk_run.push(cp)
+        } else if std.text.is_alphanumeric(ch) || cp == 95u32 {
+            if !cjk_run.is_empty() {
+                flush_index_cjk_run(mut out, cjk_run.view_of())
+                cjk_run.clear()
+                word_after_cjk = true
+            }
+            word_run.push(cp)
+        } else {
+            if !cjk_run.is_empty() {
+                flush_index_cjk_run(mut out, cjk_run.view_of())
+                cjk_run.clear()
+            }
+            if !word_run.is_empty() {
+                if word_after_cjk {
+                    flush_index_word_run(mut out, word_run.view_of())
+                }
+                word_run.clear()
+                word_after_cjk = false
+            }
+        }
+    }
+    if !cjk_run.is_empty() {
+        flush_index_cjk_run(mut out, cjk_run.view_of())
+    }
+    if !word_run.is_empty() && word_after_cjk {
+        flush_index_word_run(mut out, word_run.view_of())
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}

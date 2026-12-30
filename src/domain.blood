@@ -1,0 +1,252 @@
+/// Unified domain types for `aglog` log indexing and search.
+namespace aglog.domain
+
+/// Validated byte offset within a JSONL source file (up to 100 TiB).
+pub type ByteOffset = u64 where self <= 109_951_162_777_600u64
+
+/// Validated token count bound (up to 1 trillion tokens).
+pub type TokenCount = u64 where self <= 1_000_000_000_000u64
+
+/// Validated message sequence index within a session (up to 100 million messages).
+pub type MessageSeq = u64 where self <= 100_000_000u64
+
+/// Clamp a raw byte offset into `ByteOffset`.
+pub fn clamp_offset(v: u64) -> ByteOffset {
+    ByteOffset.check(v) ?? ByteOffset(109_951_162_777_600u64)
+}
+
+/// Clamp a raw token count into `TokenCount`.
+pub fn clamp_tokens(v: u64) -> TokenCount {
+    TokenCount.check(v) ?? TokenCount(1_000_000_000_000u64)
+}
+
+/// Clamp a raw message sequence number into `MessageSeq`.
+pub fn clamp_seq(v: u64) -> MessageSeq {
+    MessageSeq.check(v) ?? MessageSeq(100_000_000u64)
+}
+
+/// Supported agent log sources.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Harness {
+    Claude,
+    Codex,
+    Agy,
+    AgyT3,
+}
+
+pub fn Harness.as_str(h: Harness) -> str {
+    match h {
+        .Claude => "claude",
+        .Codex => "codex",
+        .Agy => "agy",
+        .AgyT3 => "agy-t3",
+    }
+}
+
+pub fn Harness.from_str(s: str) -> Option<Harness> {
+    match s {
+        "claude" => .Some(.Claude),
+        "codex" => .Some(.Codex),
+        "agy" => .Some(.Agy),
+        "agy-t3" => .Some(.AgyT3),
+        _ => .None,
+    }
+}
+
+/// Speaker role for indexed visible messages.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum Role {
+    User,
+    Assistant,
+}
+
+pub fn Role.as_str(r: Role) -> str {
+    match r {
+        .User => "user",
+        .Assistant => "assistant",
+    }
+}
+
+/// Token accounting across harnesses.
+@derive(Copy, Eq, Show)
+pub struct TokenUsage {
+    pub input_tokens: TokenCount = 0,
+    pub cache_read_tokens: TokenCount = 0,
+    pub cache_write_tokens: TokenCount = 0,
+    pub output_tokens: TokenCount = 0,
+}
+
+pub fn TokenUsage.add(a: TokenUsage, b: TokenUsage) -> TokenUsage {
+    let ai: u64 = a.input_tokens
+    let bi: u64 = b.input_tokens
+    let acr: u64 = a.cache_read_tokens
+    let bcr: u64 = b.cache_read_tokens
+    let acw: u64 = a.cache_write_tokens
+    let bcw: u64 = b.cache_write_tokens
+    let ao: u64 = a.output_tokens
+    let bo: u64 = b.output_tokens
+    TokenUsage {
+        input_tokens: clamp_tokens(ai.saturating_add(bi)),
+        cache_read_tokens: clamp_tokens(acr.saturating_add(bcr)),
+        cache_write_tokens: clamp_tokens(acw.saturating_add(bcw)),
+        output_tokens: clamp_tokens(ao.saturating_add(bo)),
+    }
+}
+
+pub fn TokenUsage.is_zero(u: TokenUsage) -> bool {
+    u.input_tokens == 0
+        && u.cache_read_tokens == 0
+        && u.cache_write_tokens == 0
+        && u.output_tokens == 0
+}
+
+/// Metadata for a discovered JSONL source file.
+@derive(Eq, Show)
+pub struct SourceFile {
+    pub harness: Harness,
+    pub path: str,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub inode: u64 = 0,
+}
+
+/// Persisted incremental cursor state for one indexed source file.
+@derive(Eq, Show)
+pub struct FileState {
+    pub path: str,
+    pub harness: Harness,
+    pub session_id: str,
+    pub mtime_ns: i64,
+    pub size: u64,
+    pub inode: u64 = 0,
+    pub byte_offset: ByteOffset,
+    pub next_seq: MessageSeq = 0,
+    pub last_model: str = "",
+    pub last_msg_key: str = "",
+}
+
+/// Partial session metadata update accumulated from one or more JSONL lines.
+@derive(Eq, Show)
+pub struct SessionPatch {
+    pub session_id: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+    pub git_branch: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub is_subagent: Option<bool> = .None,
+    pub parent_session_id: Option<str> = .None,
+    pub started_at: Option<str> = .None,
+    pub updated_at: Option<str> = .None,
+    pub token_delta: TokenUsage = TokenUsage {},
+    pub token_total_override: Option<TokenUsage> = .None,
+}
+
+priv fn take_non_empty(move prev: Option<str>, next: Option<str>) -> Option<str> {
+    if next is .Some(s) && !s.is_empty() {
+        .Some(s.clone())
+    } else {
+        prev
+    }
+}
+
+priv fn take_first_non_empty(move prev: Option<str>, next: Option<str>) -> Option<str> {
+    if prev is .Some(s) && !s.is_empty() {
+        prev
+    } else if next is .Some(s) && !s.is_empty() {
+        .Some(s.clone())
+    } else {
+        prev
+    }
+}
+
+priv fn take_earliest(move prev: Option<str>, next: Option<str>) -> Option<str> {
+    match (prev, next) {
+        (.None, .Some(s)) if !s.is_empty() => .Some(s.clone()),
+        (.Some(p), .Some(n)) if !n.is_empty() && (p.is_empty() || n < p) => .Some(n.clone()),
+        (p, _) => p,
+    }
+}
+
+priv fn take_latest(move prev: Option<str>, next: Option<str>) -> Option<str> {
+    match (prev, next) {
+        (.None, .Some(s)) if !s.is_empty() => .Some(s.clone()),
+        (.Some(p), .Some(n)) if !n.is_empty() && (p.is_empty() || n > p) => .Some(n.clone()),
+        (p, _) => p,
+    }
+}
+
+pub fn SessionPatch.merge(mut p: SessionPatch, other: SessionPatch) {
+    p.session_id = take_first_non_empty(std.mem.take(mut p.session_id), other.session_id)
+    p.cwd = take_non_empty(std.mem.take(mut p.cwd), other.cwd)
+    p.git_branch = take_non_empty(std.mem.take(mut p.git_branch), other.git_branch)
+    p.title = take_non_empty(std.mem.take(mut p.title), other.title)
+    p.model = take_non_empty(std.mem.take(mut p.model), other.model)
+    p.parent_session_id = take_first_non_empty(std.mem.take(mut p.parent_session_id), other.parent_session_id)
+    if other.is_subagent is .Some(true) {
+        p.is_subagent = .Some(true)
+    } else if p.is_subagent is .None && other.is_subagent is .Some(false) {
+        p.is_subagent = .Some(false)
+    }
+    p.started_at = take_earliest(std.mem.take(mut p.started_at), other.started_at)
+    p.updated_at = take_latest(std.mem.take(mut p.updated_at), other.updated_at)
+    p.token_delta = TokenUsage.add(p.token_delta, other.token_delta)
+    if other.token_total_override is .Some(total) {
+        p.token_total_override = .Some(total)
+    }
+}
+
+pub fn SessionPatch.is_empty(p: SessionPatch) -> bool {
+    p.session_id is .None
+        && p.cwd is .None
+        && p.git_branch is .None
+        && p.title is .None
+        && p.model is .None
+        && p.is_subagent is .None
+        && p.parent_session_id is .None
+        && p.started_at is .None
+        && p.updated_at is .None
+        && p.token_delta.is_zero()
+        && p.token_total_override is .None
+}
+
+/// One normalized visible turn extracted from a log line.
+@derive(Eq, Show)
+pub struct ParsedMessage {
+    pub role: Role,
+    pub content: str,
+    pub timestamp: str = "",
+    pub model: str = "",
+    pub tokens: TokenUsage = TokenUsage {},
+    pub is_sidechain: bool = false,
+    pub external_id: str = "",
+}
+
+/// Result of parsing a single JSONL line.
+@derive(Eq, Show)
+pub enum ParseEvent {
+    Skip,
+    SessionMeta(SessionPatch),
+    Message {
+        msg: ParsedMessage,
+        meta: SessionPatch,
+    },
+}
+
+/// Incremental synchronization decision for one discovered source file.
+@derive(Copy, Eq, Show)
+pub enum SyncAction {
+    Skip,
+    Append { from_offset: ByteOffset },
+    Reindex,
+}
+
+/// Summary metrics emitted by `aglog index`.
+@derive(Copy, std.Json, Eq, Show)
+pub struct IndexReport {
+    pub processed_files: u64 = 0,
+    pub reindexed_files: u64 = 0,
+    pub skipped_files: u64 = 0,
+    pub indexed_messages: u64 = 0,
+    pub failed_files: u64 = 0,
+    pub elapsed_ms: u64 = 0,
+}

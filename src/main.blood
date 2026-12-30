@@ -1,0 +1,99 @@
+/// CLI entrypoint for `aglog` (Milestone 1: `aglog index`).
+namespace aglog
+
+@derive(cli.Command)
+pub struct IndexArgs {
+    @cli.Command(help: "Rebuild the index from scratch")
+    full: bool,
+    @cli.Command(help: "Print summary report as JSON")
+    json: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer")
+pub enum Cli {
+    @cli.Command(help: "Incrementally index JSONL logs into SQLite")
+    Index(IndexArgs),
+}
+
+priv fn format_report(report: aglog.domain.IndexReport, as_json: bool) -> str {
+    if as_json {
+        let s = std.json.encode(report)
+        s.push("\n")
+        s
+    } else {
+        "processed=${report.processed_files} reindexed=${report.reindexed_files} skipped=${report.skipped_files} messages=${report.indexed_messages} failed=${report.failed_files} elapsed_ms=${report.elapsed_ms}\n"
+    }
+}
+
+priv fn ensure_parent_dir(db_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(db_path)) is .Ok(parent) {
+        if !parent.is_empty() && parent != "." {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+}
+
+priv fn run_index(move args: IndexArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(db_path) = aglog.discover.default_db_path(args.db_path) else {
+        std.sys.Stdio.eprintln("aglog: could not determine index db path; set --db-path, AGLOG_DB_PATH, XDG_CACHE_HOME, or HOME")
+        return 1
+    }
+    if (try ensure_parent_dir(db_path)) is .Err(e) {
+        std.sys.Stdio.eprintln("aglog: failed to create index directory for ${e.path}")
+        return 1
+    }
+    let cfg = aglog.discover.SourceConfig.resolve(.{
+        claude_dir: args.claude_dir,
+        codex_dir: args.codex_dir,
+        codex_index_path: args.codex_index,
+        agy_dir: args.agy_dir,
+        agy_t3_dir: args.agy_t3_dir,
+    })
+    let opts = aglog.indexer.SyncOptions { full: args.full }
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            aglog.indexer.sync(cfg, opts)?
+        }
+    }
+    match res {
+        .Ok(report) => {
+            let line = format_report(report, args.json)
+            if (try std.sys.Stdio.write_out(line)) is .Err(_) {
+                return 1
+            }
+            0
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("aglog: index failed: $e")
+            1
+        }
+    }
+}
+
+/// Execute CLI commands without spawning subprocesses or accessing the network.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let parsed = try cli.parse_versioned<Cli>("aglog", "0.1.0", args)
+    match move parsed {
+        .Ok(.Index(idx)) => run_index(move idx),
+        .Err(u) => cli.report(move u),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        run_cli(std.os.args())
+    }
+}

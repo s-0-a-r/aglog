@@ -1,0 +1,329 @@
+/// Fast-skip JSONL parser for Claude Code session and subagent logs.
+namespace aglog.parser.claude
+
+/// Line-level classification used to skip large irrelevant records without allocating.
+@derive(Copy, Eq, Show)
+pub enum LineKind {
+    Skip,
+    User,
+    Assistant,
+    AiTitle,
+    CustomTitle,
+}
+
+/// Per-file parser state for deduplicating multi-line assistant `message.usage` entries.
+@derive(Eq, Show)
+pub struct ParserState {
+    pub last_assistant_msg_id: str = "",
+}
+
+/// Classify a Claude Code JSONL line by its top-level `"type"` field with zero heap allocations.
+pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    while c.next_field()? is .Some(f) {
+        if f.key_eq("type") {
+            if f.value.kind()? is .Str {
+                let raw = f.value.as_str_raw()?
+                if aglog.jsonl.bytes_eq(raw, "user") {
+                    return .User
+                } else if aglog.jsonl.bytes_eq(raw, "assistant") {
+                    return .Assistant
+                } else if aglog.jsonl.bytes_eq(raw, "ai-title") {
+                    return .AiTitle
+                } else if aglog.jsonl.bytes_eq(raw, "custom-title") {
+                    return .CustomTitle
+                }
+            }
+            return .Skip
+        }
+    }
+    .Skip
+}
+
+priv fn file_stem(path: str) -> str {
+    let bs: [u8] = path
+    let start: u64 = 0
+    for i in 0..bs.len {
+        if bs[i] == 47u8 {
+            start = i + 1
+        }
+    }
+    let end = bs.len
+    if path.ends_with(".jsonl") && end >= start + 6 {
+        end -= 6
+    }
+    if end > start {
+        path[start..end].clone()
+    } else {
+        "unknown"
+    }
+}
+
+/// Isolate Claude subagent transcripts from their parent session ID.
+pub fn subagent_session_id(path: str, base_session_id: str, agent_id: Option<str>) -> (str, bool, Option<str>) {
+    let in_subagents = std.text.find_sub_in(path, 0, path.len(), "/subagents/") is .Some(_)
+    if !in_subagents {
+        return (base_session_id.clone(), false, .None)
+    }
+    let aid = match agent_id {
+        .Some(id) if !id.is_empty() => id.clone(),
+        _ => file_stem(path),
+    }
+    let sid = if base_session_id.is_empty() {
+        "agent:$aid"
+    } else {
+        "$base_session_id:agent:$aid"
+    }
+    let parent: Option<str> = if base_session_id.is_empty() {
+        .None
+    } else {
+        .Some(base_session_id.clone())
+    }
+    (sid, true, parent)
+}
+
+priv fn has_text_block(content_c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    match content_c.kind()? {
+        .Str => true,
+        .Array => {
+            let iter = content_c
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("type") && f.value.kind()? is .Str {
+                            if aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "text") {
+                                return true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+priv fn extract_visible_text(content_c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match content_c.kind()? {
+        .Str => content_c.as_str()?,
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let iter = content_c
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let is_text = false
+                    let text_val: Option<str> = .None
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("type") && f.value.kind()? is .Str {
+                            if aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "text") {
+                                is_text = true
+                            } else {
+                                is_text = false
+                                break
+                            }
+                        } else if f.key_eq("text") && f.value.kind()? is .Str {
+                            text_val = .Some(f.value.as_str()?)
+                        }
+                    }
+                    if is_text {
+                        if text_val is .Some(t) {
+                            if !t.is_empty() {
+                                if !out.is_empty() {
+                                    out.push_byte(10u8)
+                                }
+                                out.push_str(t)
+                            }
+                        }
+                    }
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        _ => "",
+    }
+}
+
+priv fn parse_usage(msg_c: std.json.Cursor) -> aglog.domain.TokenUsage fails { std.json.Bad } {
+    let .Some(u) = msg_c.opt_field("usage")? else {
+        return aglog.domain.TokenUsage {}
+    }
+    if !(u.kind()? is .Object) {
+        return aglog.domain.TokenUsage {}
+    }
+    aglog.domain.TokenUsage {
+        input_tokens: aglog.domain.clamp_tokens(u.u64_or("input_tokens", 0)?),
+        cache_read_tokens: aglog.domain.clamp_tokens(u.u64_or("cache_read_input_tokens", 0)?),
+        cache_write_tokens: aglog.domain.clamp_tokens(u.u64_or("cache_creation_input_tokens", 0)?),
+        output_tokens: aglog.domain.clamp_tokens(u.u64_or("output_tokens", 0)?),
+    }
+}
+
+priv fn build_common_meta(root: std.json.Cursor, path: str) -> (aglog.domain.SessionPatch, str, bool) fails { std.json.Bad } {
+    let raw_sid = root.opt_str("sessionId")? ?? ""
+    let agent_id = root.opt_str("agentId")?
+    let (sid, in_sub, parent) = subagent_session_id(path, raw_sid, agent_id)
+    let sidechain = root.bool_or("isSidechain", false)?
+    let is_sub = in_sub || sidechain
+    let ts = root.opt_str("timestamp")? ?? ""
+    let cwd = root.opt_str("cwd")?
+    let branch = root.opt_str("gitBranch")?
+    let meta = aglog.domain.SessionPatch {
+        session_id: if sid.is_empty() { .None } else { .Some(sid) },
+        cwd,
+        git_branch: branch,
+        is_subagent: if is_sub { .Some(true) } else { .None },
+        parent_session_id: parent,
+        started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+        updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+    }
+    (meta, ts, is_sub)
+}
+
+/// Parse one Claude Code JSONL line, updating `state.last_assistant_msg_id` for token dedup.
+pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain.ParseEvent fails { std.json.Bad } {
+    let kind = classify(line)?
+    match kind {
+        .Skip => .Skip,
+        .AiTitle => {
+            let root = std.json.Cursor.new(line)
+            let raw_sid = root.opt_str("sessionId")? ?? ""
+            let (sid, in_sub, parent) = subagent_session_id(path, raw_sid, .None)
+            let title = root.opt_str("aiTitle")?
+            let meta = aglog.domain.SessionPatch {
+                session_id: if sid.is_empty() { .None } else { .Some(sid) },
+                title,
+                is_subagent: if in_sub { .Some(true) } else { .None },
+                parent_session_id: parent,
+            }
+            if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+        }
+        .CustomTitle => {
+            let root = std.json.Cursor.new(line)
+            let raw_sid = root.opt_str("sessionId")? ?? ""
+            let (sid, in_sub, parent) = subagent_session_id(path, raw_sid, .None)
+            let title = root.opt_str("customTitle")?
+            let meta = aglog.domain.SessionPatch {
+                session_id: if sid.is_empty() { .None } else { .Some(sid) },
+                title,
+                is_subagent: if in_sub { .Some(true) } else { .None },
+                parent_session_id: parent,
+            }
+            if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+        }
+        .User => {
+            let root = std.json.Cursor.new(line)
+            if root.bool_or("isMeta", false)? {
+                return .Skip
+            }
+            let .Some(msg_c) = root.opt_field("message")? else {
+                return .Skip
+            }
+            if !(msg_c.kind()? is .Object) {
+                return .Skip
+            }
+            let .Some(content_c) = msg_c.opt_field("content")? else {
+                return .Skip
+            }
+            if !has_text_block(content_c)? {
+                return .Skip
+            }
+            let raw_text = extract_visible_text(content_c)?
+            let text = aglog.normalize.strip_wrappers(raw_text)
+            let (meta, ts, is_sub) = build_common_meta(root, path)?
+            if text.is_empty() {
+                if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+            } else {
+                let uuid = root.opt_str("uuid")? ?? ""
+                .Message {
+                    msg: aglog.domain.ParsedMessage {
+                        role: .User,
+                        content: text,
+                        timestamp: ts,
+                        is_sidechain: is_sub,
+                        external_id: uuid,
+                    },
+                    meta,
+                }
+            }
+        }
+        .Assistant => {
+            let root = std.json.Cursor.new(line)
+            let .Some(msg_c) = root.opt_field("message")? else {
+                return .Skip
+            }
+            if !(msg_c.kind()? is .Object) {
+                return .Skip
+            }
+            let id_raw = msg_c.opt_str_raw("id")?
+            let is_dup_id = match id_raw {
+                .Some(raw) if raw.len > 0 && !state.last_assistant_msg_id.is_empty() => {
+                    aglog.jsonl.bytes_eq(raw, state.last_assistant_msg_id)
+                }
+                _ => false,
+            }
+            let has_text = match msg_c.opt_field("content")? {
+                .Some(cc) => has_text_block(cc)?,
+                .None => false,
+            }
+            // Skip repeated thinking/tool_use chunks of an already-counted assistant message.
+            if !has_text && is_dup_id {
+                return .Skip
+            }
+            let tokens = if is_dup_id {
+                aglog.domain.TokenUsage {}
+            } else {
+                parse_usage(msg_c)?
+            }
+            if !is_dup_id {
+                if id_raw is .Some(raw) {
+                    if raw.len > 0 {
+                        state.last_assistant_msg_id = msg_c.opt_str("id")? ?? ""
+                    }
+                }
+            }
+            let raw_text = if has_text {
+                match msg_c.opt_field("content")? {
+                    .Some(cc) => extract_visible_text(cc)?,
+                    .None => "",
+                }
+            } else {
+                ""
+            }
+            let text = if raw_text.is_empty() {
+                ""
+            } else {
+                aglog.normalize.strip_wrappers(raw_text)
+            }
+            let model = msg_c.opt_str("model")? ?? ""
+            let (meta, ts, is_sub) = build_common_meta(root, path)?
+            if !model.is_empty() {
+                meta.model = .Some(model.clone())
+            }
+            meta.token_delta = tokens
+            if text.is_empty() {
+                if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
+            } else {
+                let ext_id = match id_raw {
+                    .Some(raw) if raw.len > 0 => msg_c.opt_str("id")? ?? "",
+                    _ => root.opt_str("uuid")? ?? "",
+                }
+                .Message {
+                    msg: aglog.domain.ParsedMessage {
+                        role: .Assistant,
+                        content: text,
+                        timestamp: ts,
+                        model,
+                        tokens,
+                        is_sidechain: is_sub,
+                        external_id: ext_id,
+                    },
+                    meta,
+                }
+            }
+        }
+    }
+}
