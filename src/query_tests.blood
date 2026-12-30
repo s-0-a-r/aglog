@@ -125,7 +125,8 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
             false
         } catch {
             ShowError.Ambiguous { .. } => true,
-            _ => false,
+            ShowError.NotFound { .. } => false,
+            _ => ?,
         }
         assert amb
 
@@ -134,7 +135,8 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
             false
         } catch {
             ShowError.NotFound { .. } => true,
-            _ => false,
+            ShowError.Ambiguous { .. } => false,
+            _ => ?,
         }
         assert miss
 
@@ -143,7 +145,8 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
             false
         } catch {
             ShowError.NotFound { .. } => true,
-            _ => false,
+            ShowError.Ambiguous { .. } => false,
+            _ => ?,
         }
         assert short_miss
 
