@@ -477,8 +477,121 @@ pub struct StatsResult {
     pub buckets: Vec<StatsBucket>,
 }
 
-priv fn sum_tokens(inp: i64, cr: i64, cw: i64, outp: i64) -> i64 {
+/// Sum token counters using saturating arithmetic.
+pub fn total_tokens(inp: i64, cr: i64, cw: i64, outp: i64) -> i64 {
     inp.saturating_add(cr).saturating_add(cw).saturating_add(outp)
+}
+
+/// Filter parameters for `list_sessions`.
+@derive(Eq, Show)
+pub struct SessionListFilter {
+    pub query: Option<str> = .None,
+    pub harness: Option<aglog.domain.Harness> = .None,
+    pub project: Option<str> = .None,
+    pub dates: DateRange = DateRange {},
+    pub include_subagents: bool = false,
+    pub limit: SearchLimit = 500,
+}
+
+@derive(sql.Row)
+priv struct SessionSummaryRow {
+    id: str,
+    harness: str,
+    cwd: str,
+    title: str,
+    model: str,
+    is_subagent: i64,
+    started_at: str,
+    updated_at: str,
+    message_count: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+}
+
+/// Summary row for session browser listings and TUI pickers.
+@derive(std.Json, Eq, Show)
+pub struct SessionSummary {
+    pub id: str,
+    pub harness: str,
+    pub cwd: str,
+    pub title: str,
+    pub model: str,
+    pub is_subagent: bool,
+    pub started_at: str,
+    pub updated_at: str,
+    pub message_count: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+}
+
+/// List sessions filtered by metadata and optional full-text message query.
+pub fn list_sessions(filter: SessionListFilter) -> Vec<SessionSummary> needs { sql.Db } fails { sql.Error } {
+    let raw_query = match filter.query {
+        .Some(q) => q.trim(),
+        .None => "",
+    }
+    let query_sql = "SELECT s.id, s.harness, s.cwd, s.title, s.model, s.is_subagent, s.started_at, s.updated_at, s.message_count, s.input_tokens, s.cache_read_tokens, s.cache_write_tokens, s.output_tokens FROM sessions s WHERE 1 = 1"
+    let params: Vec<sql.Val> = []
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0")
+    }
+    if filter.harness is .Some(h) {
+        query_sql.push(" AND s.harness = ?")
+        params.push(sql.text(h.as_str()))
+    }
+    if filter.project is .Some(proj) {
+        if !proj.is_empty() {
+            query_sql.push(" AND instr(lower(s.cwd), lower(?)) > 0")
+            params.push(sql.text(proj))
+        }
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND COALESCE(NULLIF(s.updated_at, ''), s.started_at) >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND COALESCE(NULLIF(s.updated_at, ''), s.started_at) != '' AND COALESCE(NULLIF(s.updated_at, ''), s.started_at) < ?")
+        params.push(sql.text(until_ex))
+    }
+    if !raw_query.is_empty() {
+        let .Some(fts_query) = aglog.normalize.build_fts_query(raw_query) else {
+            return []
+        }
+        if filter.include_subagents {
+            query_sql.push(" AND s.id IN (SELECT m.session_id FROM messages m JOIN messages_fts f ON m.id = f.rowid WHERE messages_fts MATCH ?)")
+        } else {
+            query_sql.push(" AND s.id IN (SELECT m.session_id FROM messages m JOIN messages_fts f ON m.id = f.rowid WHERE messages_fts MATCH ? AND m.is_sidechain = 0)")
+        }
+        params.push(sql.text(fts_query))
+    }
+    let lim: u64 = filter.limit
+    query_sql.push(" ORDER BY COALESCE(NULLIF(s.updated_at, ''), s.started_at) DESC, s.id DESC LIMIT ?")
+    params.push(sql.int(lim.to_i64()))
+
+    let rows = sql.query_as<SessionSummaryRow>(query_sql, params.view_of())?
+    let out: Vec<SessionSummary> = []
+    for r in move rows {
+        out.push(SessionSummary {
+            id: r.id,
+            harness: r.harness,
+            cwd: r.cwd,
+            title: r.title,
+            model: r.model,
+            is_subagent: r.is_subagent != 0,
+            started_at: r.started_at,
+            updated_at: r.updated_at,
+            message_count: r.message_count,
+            input_tokens: r.input_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            output_tokens: r.output_tokens,
+        })
+    }
+    out
 }
 
 /// Aggregate session, message, and token counts grouped by `filter.group_by`.
@@ -512,7 +625,7 @@ pub fn stats(filter: StatsFilter) -> StatsResult needs { sql.Db } fails { sql.Er
     let buckets: Vec<StatsBucket> = []
     let totals = StatsTotals {}
     for r in move rows {
-        let total = sum_tokens(r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens)
+        let total = total_tokens(r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens)
         totals.sessions = totals.sessions.saturating_add(r.sessions)
         totals.messages = totals.messages.saturating_add(r.messages)
         totals.input_tokens = totals.input_tokens.saturating_add(r.input_tokens)
