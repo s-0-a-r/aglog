@@ -482,8 +482,12 @@ priv fn session_meta_line(detail: aglog.query.SessionDetail) -> str {
     out
 }
 
-priv fn session_token_line(detail: aglog.query.SessionDetail) -> str {
+priv fn session_model_line(detail: aglog.query.SessionDetail) -> str {
     let model = if detail.model.is_empty() { "unknown" } else { detail.model }
+    "model: $model (${detail.message_count} msgs)"
+}
+
+priv fn session_token_line(detail: aglog.query.SessionDetail) -> str {
     let total = format_compact_tokens(aglog.query.total_tokens(
         detail.input_tokens,
         detail.cache_read_tokens,
@@ -494,7 +498,7 @@ priv fn session_token_line(detail: aglog.query.SessionDetail) -> str {
     let cr_s = format_compact_tokens(detail.cache_read_tokens)
     let cw_s = format_compact_tokens(detail.cache_write_tokens)
     let out_s = format_compact_tokens(detail.output_tokens)
-    "$model | ${detail.message_count}m | $total (in:$in_s cr:$cr_s cw:$cw_s out:$out_s)"
+    "tok: $total (in $in_s cr $cr_s cw $cw_s out $out_s)"
 }
 
 priv fn turn_header_line(turn: aglog.query.ShowTurn) -> str {
@@ -512,10 +516,11 @@ priv fn turn_header_line(turn: aglog.query.ShowTurn) -> str {
 /// Declare the 2-pane TUI layout, routing all external log fields through `v.text_untrusted`.
 pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
     let th = v.theme()
-    let sub_tag = if s.include_subagents { " | +sub" } else { "" }
-    let top_right = "${s.visible_sessions.len()} sessions | h:${s.harness.label()} | d:${s.date_label()}$sub_tag"
-    let max_rows = if v.rows > LEFT_CHROME_ROWS { (v.rows - LEFT_CHROME_ROWS).to_u64() } else { 1u64 }
     let total_sessions = s.visible_sessions.len()
+    let count_unit = if total_sessions == 1 { "session" } else { "sessions" }
+    let sub_tag = if s.include_subagents { " | +sub" } else { "" }
+    let top_right = "$total_sessions $count_unit | h:${s.harness.label()} | d:${s.date_label()}$sub_tag"
+    let max_rows = if v.rows > LEFT_CHROME_ROWS { (v.rows - LEFT_CHROME_ROWS).to_u64() } else { 1u64 }
     if total_sessions == 0 {
         s.selected_idx = 0
         s.list_scroll = 0
@@ -602,6 +607,7 @@ pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
                         let d = res.session
                         v.text_untrusted(preview_title(res), .{ foreground: th.title.foreground, width: .Fill, height: .fixed(1), cut: .Right, bold: true })
                         v.text_untrusted(session_meta_line(d), .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        v.text_untrusted(session_model_line(d), .{ foreground: th.accent.foreground, width: .Fill, height: .fixed(1), cut: .Right })
                         v.text_untrusted(session_token_line(d), .{ foreground: th.accent.foreground, width: .Fill, height: .fixed(1), cut: .Right })
                         v.divider(.{ foreground: th.border })
                         v.scroll("preview_scroll", .{ width: .Fill, height: .Fill, offset_y: s.preview_scroll, scrollbar: true }) { v =>

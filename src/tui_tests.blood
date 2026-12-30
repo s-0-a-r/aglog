@@ -96,16 +96,19 @@ test "2-pane layout renders cleanly with zero audit issues at 120x36 and 80x24" 
         let _ = app_wide.draw { v => draw_tui(mut state, mut v) }
         assert_clean_frame(app_wide)
         assert app_wide.contains("aglog tui")
+        assert app_wide.contains("2 sessions |")
         assert app_wide.contains("Indexer Design")
         assert app_wide.contains("Release Notes")
-        assert app_wide.contains("claude-opus | 2m | 200")
+        assert app_wide.contains("model: claude-opus (2 msgs)")
+        assert app_wide.contains("tok: 200 (in 100 cr 40 cw 10 out 50)")
         assert app_wide.contains("増分インデックス")
 
         let app_min = tui.TestApp.new<TuiMsg>(80, 24)
         let _ = app_min.draw { v => draw_tui(mut state, mut v) }
         assert_clean_frame(app_min)
         assert app_min.contains("Indexer Design")
-        assert app_min.contains("claude-opus | 2m | 200")
+        assert app_min.contains("model: claude-opus (2 msgs)")
+        assert app_min.contains("tok: 200 (in 100 cr 40 cw 10 out 50)")
     }
 }
 
@@ -132,7 +135,9 @@ test "search combines fuzzy picker matching and Japanese FTS5 content search" {
         type_str(mut app, mut state, "増分インデックス")
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-claude-1"
-        assert app.contains("claude-opus | 2m | 200")
+        assert app.contains("1 session |")
+        assert app.contains("model: claude-opus (2 msgs)")
+        assert app.contains("tok: 200 (in 100 cr 40 cw 10 out 50)")
     }
 }
 
@@ -251,7 +256,7 @@ test "untitled agy-t3 shows first prompt, Tab cycles 3 stops, Enter and slash ju
         let _ = app.draw { v => draw_tui(mut state, mut v) }
         assert_clean_frame(app)
         assert app.contains("Investigate PTY ghosting issue")
-        assert app.contains("1.06B")
+        assert app.contains("tok: 1.06B")
 
         assert app.rt.view.focused == state.search_id
         let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
