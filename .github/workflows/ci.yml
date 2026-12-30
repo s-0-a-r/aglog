@@ -92,21 +92,23 @@ jobs:
           "$BIN_FILE" --version
 
       - name: Fetch locked dependencies
-        run: blood pkg fetch --frozen
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
 
       - name: Check
-        run: blood check
+        run: blood check --frozen
 
       - name: Test
-        run: blood test
+        run: blood test --frozen
 
       - name: Lint
-        run: blood lint
+        run: blood lint --frozen
 
       - name: Dead-code lint
-        run: blood lint --dead --entry aglog.main
+        run: blood lint --frozen --dead --entry aglog.main
 
       - name: Build binary
         run: |
-          blood build aglog.main -o ./aglog
+          blood build --frozen aglog.main -o ./aglog
           ./aglog --version
