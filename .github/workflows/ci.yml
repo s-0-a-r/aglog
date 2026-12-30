@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  ci:
+    name: CI (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Read Blood toolchain version
+        id: toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="$(awk -F'"' '/toolchain:/ { print $2; exit }' package.blood)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Blood toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood-toolchain
+          key: blood-${{ runner.os }}-${{ steps.toolchain.outputs.version }}
+
+      - name: Cache Blood packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-pkgs-${{ runner.os }}-${{ hashFiles('package.lock') }}
+          restore-keys: |
+            blood-pkgs-${{ runner.os }}-
+
+      - name: Install Blood toolchain
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          VER: ${{ steps.toolchain.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          ASSET="blood-${VER}-${TARGET}.tar.gz"
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${VER}"
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          curl -fsSL -o "${TMPDIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+          curl -fsSL -o "${TMPDIR}/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
+          (
+            cd "$TMPDIR"
+            grep "  ${ASSET}$" SHA256SUMS.txt > expected.sha256
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum -c expected.sha256
+            else
+              shasum -a 256 -c expected.sha256
+            fi
+          )
+          rm -rf "$HOME/.blood-toolchain"
+          mkdir -p "$HOME/.blood-toolchain"
+          tar -xzf "${TMPDIR}/${ASSET}" -C "$HOME/.blood-toolchain"
+
+      - name: Add Blood to PATH
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN_FILE="$(find "$HOME/.blood-toolchain" -name blood -type f | head -n1)"
+          test -n "$BIN_FILE"
+          BIN_DIR="$(dirname "$BIN_FILE")"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+          "$BIN_FILE" --version
+
+      - name: Fetch locked dependencies
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
+
+      - name: Check
+        run: blood check --frozen
+
+      - name: Test
+        run: blood test --frozen
+
+      - name: Lint
+        run: blood lint --frozen
+
+      - name: Dead-code lint
+        run: blood lint --frozen --dead --entry aglog.main
+
+      - name: Build binary
+        run: |
+          blood build --frozen aglog.main -o ./aglog
+          ./aglog --version
