@@ -39,12 +39,14 @@ Every command accepts source and database overrides (`--db-path`, `--claude-dir`
 
 `aglog tui` opens a 2-pane browser with incremental fuzzy and FTS5 search on the left and a conversation preview with model and token totals on the right.
 
-- `Tab` / `Shift+Tab` cycles focus between search input, project filter, filter buttons, and preview pane.
-- `Up` / `Down` (or `j` / `k` outside text inputs) moves session selection, or scrolls the preview when the preview pane is focused.
+- `Tab` / `Shift+Tab` cycles focus across the 3 stops (`Search`, `Project`, `Preview`).
+- `Enter` inside `Search` or `Project` jumps to `Preview`; `/` outside text inputs jumps back to `Search`.
+- `Up` / `Down` (or `Ctrl+N` / `Ctrl+P` from any pane, `j` / `k` outside text inputs) moves session selection, or scrolls `Preview` when focused (`j` / `k`).
 - `PageUp` / `PageDown` scrolls the conversation preview.
-- `Ctrl+H` cycles the harness filter (`all`, `claude`, `codex`, `agy`, `agy-t3`).
+- `Ctrl+F` cycles the harness filter (`all`, `claude`, `codex`, `agy`, `agy-t3`).
 - `Ctrl+D` cycles the date range preset (`all`, `1d`, `7d`, `30d`, and custom `rng` when `--since`/`--until` is set).
 - `Ctrl+S` toggles subagent inclusion.
+- Filter pills in the left pane also respond to mouse clicks.
 - `Esc` clears the active text input when non-empty, or quits when empty. `Ctrl+C` and `Ctrl+Q` quit immediately (`q` quits outside text inputs).
 
 ## Environment Variables

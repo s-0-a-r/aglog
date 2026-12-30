@@ -54,6 +54,7 @@ priv fn step_event(mut app: tui.TestApp<TuiMsg>, mut state: TuiState, ev: termin
         },
         .None => handle_event(mut state, app.rt.view.focused, ev, rx),
     }
+    let _ = apply_pending_focus(mut state, mut app.rt)
     state.sync_from_db()
     let _ = app.draw { v => draw_tui(mut state, mut v) }
     act
@@ -97,15 +98,14 @@ test "2-pane layout renders cleanly with zero audit issues at 120x36 and 80x24" 
         assert app_wide.contains("aglog tui")
         assert app_wide.contains("Indexer Design")
         assert app_wide.contains("Release Notes")
-        assert app_wide.contains("model=claude-opus")
-        assert app_wide.contains("total=200")
+        assert app_wide.contains("claude-opus | 2m | 200")
         assert app_wide.contains("増分インデックス")
 
         let app_min = tui.TestApp.new<TuiMsg>(80, 24)
         let _ = app_min.draw { v => draw_tui(mut state, mut v) }
         assert_clean_frame(app_min)
         assert app_min.contains("Indexer Design")
-        assert app_min.contains("model=claude-opus")
+        assert app_min.contains("claude-opus | 2m | 200")
     }
 }
 
@@ -132,7 +132,7 @@ test "search combines fuzzy picker matching and Japanese FTS5 content search" {
         type_str(mut app, mut state, "増分インデックス")
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-claude-1"
-        assert app.contains("model=claude-opus")
+        assert app.contains("claude-opus | 2m | 200")
     }
 }
 
@@ -144,12 +144,12 @@ test "harness, date preset, project, and subagent filters update visible session
         let app = tui.TestApp.new<TuiMsg>(120, 36)
         let _ = app.draw { v => draw_tui(mut state, mut v) }
 
-        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'f', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
         assert state.harness == .Claude
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-claude-1"
 
-        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'f', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
         assert state.harness == .Codex
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-codex-1"
@@ -211,6 +211,65 @@ test "navigation switches preview, PageDown scrolls preview, and empty Escape qu
 
         let quit_act = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, b"")
         assert quit_act == .Quit
+    }
+}
+
+test "untitled agy-t3 shows first prompt, Tab cycles 3 stops, Enter and slash jump focus, Ctrl+N/P navigate, and tokens compact" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        aglog.db.init_schema()?
+        aglog.db.apply_session_update("agy-uuid-only", .AgyT3, "/fx/a1.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some("/work/demo"),
+            model: .Some("gemini-neon"),
+            started_at: .Some("2026-12-30T11:00:00Z"),
+            updated_at: .Some("2026-12-30T11:05:00Z"),
+            token_delta: aglog.domain.TokenUsage { input_tokens: 1_000_000_000, cache_read_tokens: 59_000_000, output_tokens: 973_250 },
+        }, 1)?
+        aglog.db.insert_messages("agy-uuid-only", 0, [
+            aglog.domain.ParsedMessage { role: .User, content: "Investigate PTY ghosting issue", timestamp: "2026-12-30T11:00:00Z" },
+        ])?
+        aglog.db.apply_session_update("codex-second", .Codex, "/fx/x2.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some("/work/demo"),
+            title: .Some("Second Session"),
+            model: .Some("gpt-6.2-sol"),
+            started_at: .Some("2026-12-29T10:00:00Z"),
+            updated_at: .Some("2026-12-29T10:05:00Z"),
+        }, 1)?
+        aglog.db.insert_messages("codex-second", 0, [
+            aglog.domain.ParsedMessage { role: .User, content: "second prompt", timestamp: "2026-12-29T10:00:00Z" },
+        ])?
+
+        assert format_compact_tokens(0) == "0"
+        assert format_compact_tokens(950) == "950"
+        assert format_compact_tokens(8_774) == "8.8K"
+        assert format_compact_tokens(59_000_000) == "59.0M"
+        assert format_compact_tokens(1_059_973_250) == "1.06B"
+        assert format_compact_tokens(12_340_000_000) == "12.3B"
+
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+        let app = tui.TestApp.new<TuiMsg>(120, 36)
+        let _ = app.draw { v => draw_tui(mut state, mut v) }
+        assert_clean_frame(app)
+        assert app.contains("Investigate PTY ghosting issue")
+        assert app.contains("1.06B")
+
+        assert app.rt.view.focused == state.search_id
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.project_id
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.preview_id
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.search_id
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'n', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.selected_idx == 1
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'p', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.selected_idx == 0
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.preview_id
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: '/', mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.search_id
     }
 }
 

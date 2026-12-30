@@ -204,7 +204,9 @@ test "list_sessions orders newest first and filters by harness, project, dates, 
         let all = list_sessions(.{})?
         assert all.len() == 2
         assert all[0].id == "codex-beta-1"
+        assert all[0].first_prompt.contains("stats")
         assert all[1].id == "claude-alpha-1"
+        assert all[1].first_prompt.contains("増分")
 
         let with_sub = list_sessions(.{ include_subagents: true })?
         assert with_sub.len() == 3

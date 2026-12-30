@@ -499,6 +499,7 @@ priv struct SessionSummaryRow {
     harness: str,
     cwd: str,
     title: str,
+    first_prompt: str,
     model: str,
     is_subagent: i64,
     started_at: str,
@@ -517,6 +518,7 @@ pub struct SessionSummary {
     pub harness: str,
     pub cwd: str,
     pub title: str,
+    pub first_prompt: str = "",
     pub model: str,
     pub is_subagent: bool,
     pub started_at: str,
@@ -534,7 +536,7 @@ pub fn list_sessions(filter: SessionListFilter) -> Vec<SessionSummary> needs { s
         .Some(q) => q.trim(),
         .None => "",
     }
-    let query_sql = "SELECT s.id, s.harness, s.cwd, s.title, s.model, s.is_subagent, s.started_at, s.updated_at, s.message_count, s.input_tokens, s.cache_read_tokens, s.cache_write_tokens, s.output_tokens FROM sessions s WHERE 1 = 1"
+    let query_sql = "SELECT s.id, s.harness, s.cwd, s.title, COALESCE((SELECT substr(m.content, 1, 200) FROM messages m WHERE m.session_id = s.id AND m.role = 'user' ORDER BY m.seq ASC LIMIT 1), '') AS first_prompt, s.model, s.is_subagent, s.started_at, s.updated_at, s.message_count, s.input_tokens, s.cache_read_tokens, s.cache_write_tokens, s.output_tokens FROM sessions s WHERE 1 = 1"
     let params: Vec<sql.Val> = []
     if !filter.include_subagents {
         query_sql.push(" AND s.is_subagent = 0")
@@ -580,6 +582,7 @@ pub fn list_sessions(filter: SessionListFilter) -> Vec<SessionSummary> needs { s
             harness: r.harness,
             cwd: r.cwd,
             title: r.title,
+            first_prompt: r.first_prompt,
             model: r.model,
             is_subagent: r.is_subagent != 0,
             started_at: r.started_at,
