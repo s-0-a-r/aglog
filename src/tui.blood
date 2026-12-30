@@ -1,0 +1,1000 @@
+/// Interactive 2-pane terminal browser for indexed `aglog` sessions.
+namespace aglog.tui
+
+const MAX_LIST_SESSIONS: u64 = 500
+const MAX_PREVIEW_TURNS: u64 = 200
+const PREVIEW_MAX_CHARS: u64 = 2_000
+const PREVIEW_SCROLL_STEP: u32 = 8
+const LEFT_CHROME_ROWS: u16 = 8
+
+/// Harness filter cycled in the left pane of `aglog tui`.
+@derive(Copy, Eq, Show)
+pub enum HarnessFilter {
+    All,
+    Claude,
+    Codex,
+    Agy,
+    AgyT3,
+}
+
+pub fn HarnessFilter.from_opt(h: Option<aglog.domain.Harness>) -> HarnessFilter {
+    match h {
+        .None => .All,
+        .Some(.Claude) => .Claude,
+        .Some(.Codex) => .Codex,
+        .Some(.Agy) => .Agy,
+        .Some(.AgyT3) => .AgyT3,
+    }
+}
+
+pub fn HarnessFilter.as_opt(f: HarnessFilter) -> Option<aglog.domain.Harness> {
+    match f {
+        .All => .None,
+        .Claude => .Some(.Claude),
+        .Codex => .Some(.Codex),
+        .Agy => .Some(.Agy),
+        .AgyT3 => .Some(.AgyT3),
+    }
+}
+
+pub fn HarnessFilter.next(f: HarnessFilter) -> HarnessFilter {
+    match f {
+        .All => .Claude,
+        .Claude => .Codex,
+        .Codex => .Agy,
+        .Agy => .AgyT3,
+        .AgyT3 => .All,
+    }
+}
+
+pub fn HarnessFilter.label(f: HarnessFilter) -> str {
+    match f {
+        .All => "all",
+        .Claude => "claude",
+        .Codex => "codex",
+        .Agy => "agy",
+        .AgyT3 => "agy-t3",
+    }
+}
+
+/// Date range preset cycled in the left pane of `aglog tui`.
+@derive(Copy, Eq, Show)
+pub enum DatePreset {
+    All,
+    Today,
+    Last7d,
+    Last30d,
+    Custom,
+}
+
+pub fn DatePreset.label(p: DatePreset) -> str {
+    match p {
+        .All => "all",
+        .Today => "1d",
+        .Last7d => "7d",
+        .Last30d => "30d",
+        .Custom => "rng",
+    }
+}
+
+pub fn DatePreset.next(p: DatePreset, has_custom: bool) -> DatePreset {
+    match p {
+        .All => .Today,
+        .Today => .Last7d,
+        .Last7d => .Last30d,
+        .Last30d => if has_custom { .Custom } else { .All },
+        .Custom => .All,
+    }
+}
+
+pub fn resolve_date_preset(
+    preset: DatePreset,
+    today: Option<std.time.Date>,
+    custom: aglog.query.DateRange,
+) -> aglog.query.DateRange {
+    match preset {
+        .All => aglog.query.DateRange {},
+        .Custom => custom,
+        .Today => match today {
+            .Some(d) => {
+                let cur = std.time.format_date(d)
+                let next = std.time.format_date(std.time.add_days(d, 1))
+                aglog.query.DateRange { since: .Some(cur.clone()), until_raw: .Some(cur), until_exclusive: .Some(next) }
+            }
+            .None => aglog.query.DateRange {},
+        },
+        .Last7d => match today {
+            .Some(d) => {
+                let start = std.time.format_date(std.time.add_days(d, -6))
+                let cur = std.time.format_date(d)
+                let next = std.time.format_date(std.time.add_days(d, 1))
+                aglog.query.DateRange { since: .Some(start), until_raw: .Some(cur), until_exclusive: .Some(next) }
+            }
+            .None => aglog.query.DateRange {},
+        },
+        .Last30d => match today {
+            .Some(d) => {
+                let start = std.time.format_date(std.time.add_days(d, -29))
+                let cur = std.time.format_date(d)
+                let next = std.time.format_date(std.time.add_days(d, 1))
+                aglog.query.DateRange { since: .Some(start), until_raw: .Some(cur), until_exclusive: .Some(next) }
+            }
+            .None => aglog.query.DateRange {},
+        },
+    }
+}
+
+/// Interactive widget messages emitted by the 2-pane browser.
+@derive(Copy, Eq, Show)
+pub enum TuiMsg {
+    CycleHarness,
+    CycleDate,
+    ToggleSubagents,
+    SelectSession { index: u64 },
+}
+
+/// Initial filter configuration supplied by CLI flags or offline tests.
+@derive(Eq, Show)
+pub struct TuiConfig {
+    pub initial_harness: Option<aglog.domain.Harness> = .None,
+    pub initial_project: Option<str> = .None,
+    pub initial_dates: aglog.query.DateRange = aglog.query.DateRange {},
+    pub include_subagents: bool = false,
+    pub today: Option<std.time.Date> = .None,
+}
+
+/// Retained application state for `aglog tui`.
+pub struct TuiState {
+    pub search_input: tui.TextInputState,
+    pub project_input: tui.TextInputState,
+    pub harness: HarnessFilter,
+    pub date_preset: DatePreset,
+    pub custom_dates: aglog.query.DateRange,
+    pub today: Option<std.time.Date>,
+    pub include_subagents: bool,
+    pub matcher: fuzzy.Matcher,
+    pub base_sessions: Vec<aglog.query.SessionSummary>,
+    pub visible_sessions: Vec<aglog.query.SessionSummary>,
+    pub selected_idx: u64,
+    pub list_scroll: u64,
+    pub preview: Option<aglog.query.ShowResult>,
+    pub loaded_preview_id: str,
+    pub loaded_preview_subagents: bool,
+    pub preview_scroll: u32,
+    pub search_id: tui.Id,
+    pub project_id: tui.Id,
+    pub preview_id: tui.Id,
+    pub pending_focus: Option<tui.Id> = .None,
+    pub sessions_dirty: bool,
+    pub search_dirty: bool,
+    pub preview_dirty: bool,
+    pub status_error: str,
+}
+
+priv fn has_custom_dates(d: aglog.query.DateRange) -> bool {
+    d.since is .Some(_) || d.until_raw is .Some(_)
+}
+
+pub fn TuiState.new(cfg: TuiConfig) -> TuiState {
+    let proj_text = match cfg.initial_project {
+        .Some(p) => p.clone(),
+        .None => "",
+    }
+    let project_input = tui.TextInputState.with_text(tui.TextInputState.single_line(), move proj_text)
+    let preset: DatePreset = if has_custom_dates(cfg.initial_dates) { .Custom } else { .All }
+    TuiState {
+        search_input: tui.TextInputState.single_line(),
+        project_input,
+        harness: HarnessFilter.from_opt(cfg.initial_harness),
+        date_preset: preset,
+        custom_dates: cfg.initial_dates.clone(),
+        today: cfg.today,
+        include_subagents: cfg.include_subagents,
+        matcher: fuzzy.Matcher.new(.Smart),
+        base_sessions: [],
+        visible_sessions: [],
+        selected_idx: 0,
+        list_scroll: 0,
+        preview: .None,
+        loaded_preview_id: "",
+        loaded_preview_subagents: cfg.include_subagents,
+        preview_scroll: 0,
+        search_id: tui.Id.none(),
+        project_id: tui.Id.none(),
+        preview_id: tui.Id.none(),
+        pending_focus: .None,
+        sessions_dirty: true,
+        search_dirty: true,
+        preview_dirty: true,
+        status_error: "",
+    }
+}
+
+pub fn TuiState.date_label(s: TuiState) -> str {
+    s.date_preset.label()
+}
+
+pub fn TuiState.active_dates(s: TuiState) -> aglog.query.DateRange {
+    resolve_date_preset(s.date_preset, s.today, s.custom_dates)
+}
+
+priv fn contains_session_id(items: [aglog.query.SessionSummary], id: str) -> bool {
+    for item in items {
+        if item.id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clamp_selection(mut s: TuiState) {
+    let n = s.visible_sessions.len()
+    if n == 0 {
+        s.selected_idx = 0
+        s.list_scroll = 0
+    } else if s.selected_idx >= n {
+        s.selected_idx = n - 1
+    }
+}
+
+priv fn mark_sessions_dirty(mut s: TuiState) {
+    s.sessions_dirty = true
+    s.search_dirty = true
+    s.preview_dirty = true
+}
+
+priv fn move_selection(mut s: TuiState, delta: i64) -> bool {
+    let n = s.visible_sessions.len()
+    if n == 0 {
+        return false
+    }
+    let next = if delta < 0 {
+        let step = (-delta).to_u64()
+        if s.selected_idx > step { s.selected_idx - step } else { 0 }
+    } else {
+        let cand = s.selected_idx.saturating_add(delta.to_u64())
+        if cand >= n { n - 1 } else { cand }
+    }
+    if next == s.selected_idx {
+        return false
+    }
+    s.selected_idx = next
+    s.preview_dirty = true
+    true
+}
+
+priv fn scroll_preview(mut s: TuiState, delta: i64) -> bool {
+    let next = if delta < 0 {
+        let step = (-delta).to_u32()
+        s.preview_scroll.saturating_sub(step)
+    } else {
+        s.preview_scroll.saturating_add(delta.to_u32())
+    }
+    if next == s.preview_scroll {
+        return false
+    }
+    s.preview_scroll = next
+    true
+}
+
+priv fn project_filter_opt(s: TuiState) -> Option<str> {
+    let t = s.project_input.text()
+    let trimmed = t.trim()
+    if trimmed.is_empty() {
+        .None
+    } else {
+        .Some(trimmed)
+    }
+}
+
+/// Synchronize session list, hybrid fuzzy + FTS5 filtering, and preview from SQLite.
+pub fn TuiState.sync_from_db(mut s: TuiState) needs { sql.Db } {
+    let limit = aglog.query.SearchLimit(MAX_LIST_SESSIONS)
+    if s.sessions_dirty {
+        let filter = aglog.query.SessionListFilter {
+            query: .None,
+            harness: s.harness.as_opt(),
+            project: project_filter_opt(s),
+            dates: s.active_dates(),
+            include_subagents: s.include_subagents,
+            limit,
+        }
+        match try aglog.query.list_sessions(filter) {
+            .Ok(rows) => {
+                s.base_sessions = move rows
+                s.status_error = ""
+            }
+            .Err(e) => {
+                s.base_sessions = []
+                s.status_error = "list error: $e"
+            }
+        }
+        s.sessions_dirty = false
+        s.search_dirty = true
+    }
+
+    if s.search_dirty {
+        let q = s.search_input.text().trim()
+        if q.is_empty() {
+            s.visible_sessions = s.base_sessions.clone()
+        } else {
+            let candidates: Vec<str> = []
+            for sess in s.base_sessions {
+                let fp = aglog.normalize.single_line_snippet(sess.first_prompt, 120)
+                candidates.push("${sess.title} $fp ${sess.cwd} ${sess.model} ${sess.harness} ${sess.id}")
+            }
+            let ranked = s.matcher.rank_lines(q, candidates.view_of(), 0, .Fuzzy)
+            let merged: Vec<aglog.query.SessionSummary> = []
+            for r in ranked {
+                merged.push(s.base_sessions[r.index].clone())
+            }
+            let fts_filter = aglog.query.SessionListFilter {
+                query: .Some(q),
+                harness: s.harness.as_opt(),
+                project: project_filter_opt(s),
+                dates: s.active_dates(),
+                include_subagents: s.include_subagents,
+                limit,
+            }
+            match try aglog.query.list_sessions(fts_filter) {
+                .Ok(fts_rows) => {
+                    for row in move fts_rows {
+                        if !contains_session_id(merged.view_of(), row.id) {
+                            merged.push(move row)
+                        }
+                    }
+                    s.status_error = ""
+                }
+                .Err(e) => {
+                    s.status_error = "search error: $e"
+                }
+            }
+            s.visible_sessions = move merged
+        }
+        clamp_selection(mut s)
+        s.search_dirty = false
+        s.preview_dirty = true
+    }
+
+    if s.preview_dirty {
+        if s.visible_sessions.is_empty() {
+            s.preview = .None
+            s.loaded_preview_id = ""
+            s.loaded_preview_subagents = s.include_subagents
+            s.preview_scroll = 0
+            s.preview_dirty = false
+            return
+        }
+        clamp_selection(mut s)
+        let target_id = s.visible_sessions[s.selected_idx].id.clone()
+        if target_id == s.loaded_preview_id && s.loaded_preview_subagents == s.include_subagents && s.preview is .Some(_) {
+            s.preview_dirty = false
+            return
+        }
+        let opts = aglog.query.ShowOptions {
+            session_id: target_id.clone(),
+            max_chars: .Some(PREVIEW_MAX_CHARS),
+            include_subagents: s.include_subagents,
+        }
+        let loaded_ok = false
+        let err_text = ""
+        let res: Option<aglog.query.ShowResult> = try {
+            try {
+                Option.Some(aglog.query.show(opts)?)
+            } catch {
+                aglog.query.ShowError.NotFound { session_id } => {
+                    err_text = "session not found: $session_id"
+                    .None
+                }
+                aglog.query.ShowError.Ambiguous { prefix } => {
+                    err_text = "ambiguous session: $prefix"
+                    .None
+                }
+                _ => ?
+            }
+        } catch {
+            e => {
+                err_text = "preview error: $e"
+                .None
+            }
+        }
+        if res is .Some(sr) {
+            s.preview = .Some(move sr)
+            s.loaded_preview_id = target_id
+            s.loaded_preview_subagents = s.include_subagents
+            s.preview_scroll = 0
+            s.status_error = ""
+            loaded_ok = true
+        }
+        if !loaded_ok {
+            s.preview = .None
+            s.loaded_preview_id = ""
+            s.loaded_preview_subagents = s.include_subagents
+            s.preview_scroll = 0
+            s.status_error = err_text
+        }
+        s.preview_dirty = false
+    }
+}
+
+priv fn session_row_label(sess: aglog.query.SessionSummary, is_sel: bool) -> str {
+    let label = if !sess.title.is_empty() {
+        sess.title.clone()
+    } else if !sess.first_prompt.trim().is_empty() {
+        aglog.normalize.single_line_snippet(sess.first_prompt, 80)
+    } else if !sess.cwd.is_empty() {
+        sess.cwd.clone()
+    } else {
+        sess.id.clone()
+    }
+    let tag = if sess.is_subagent { "*" } else { "" }
+    let marker = if is_sel { "> " } else { "  " }
+    "$marker[${sess.harness}$tag] $label"
+}
+
+/// Format token counts compactly (`1.06B`, `12.3M`, `8.8K`, or exact integer below 1,000).
+pub fn format_compact_tokens(n: i64) -> str {
+    if n < 0 {
+        return "0"
+    }
+    if n >= 1_000_000_000 {
+        if n < 10_000_000_000 {
+            let h = (n.saturating_add(5_000_000)) / 10_000_000
+            let frac = h % 100
+            "${h / 100}.${frac / 10}${frac % 10}B"
+        } else {
+            let t = (n.saturating_add(50_000_000)) / 100_000_000
+            "${t / 10}.${t % 10}B"
+        }
+    } else if n >= 1_000_000 {
+        let t = (n.saturating_add(50_000)) / 100_000
+        "${t / 10}.${t % 10}M"
+    } else if n >= 1_000 {
+        let t = (n.saturating_add(50)) / 100
+        "${t / 10}.${t % 10}K"
+    } else {
+        "$n"
+    }
+}
+
+priv fn preview_title(res: aglog.query.ShowResult) -> str {
+    if !res.session.title.is_empty() {
+        return res.session.title.clone()
+    }
+    for turn in res.turns {
+        if turn.role == "user" && !turn.content.trim().is_empty() {
+            return aglog.normalize.single_line_snippet(turn.content, 80)
+        }
+    }
+    res.session.id.clone()
+}
+
+priv fn session_meta_line(detail: aglog.query.SessionDetail) -> str {
+    let ts = if !detail.updated_at.is_empty() { detail.updated_at } else { detail.started_at }
+    let ts_disp = if ts.is_empty() { "-" } else { ts }
+    let out = "${detail.harness} | ${detail.id} | $ts_disp"
+    if !detail.cwd.is_empty() {
+        out.push(" | ${detail.cwd}")
+    }
+    if !detail.git_branch.is_empty() {
+        out.push(" (${detail.git_branch})")
+    }
+    out
+}
+
+priv fn session_model_line(detail: aglog.query.SessionDetail) -> str {
+    let model = if detail.model.is_empty() { "unknown" } else { detail.model }
+    "model: $model (${detail.message_count} msgs)"
+}
+
+priv fn session_token_line(detail: aglog.query.SessionDetail) -> str {
+    let total = format_compact_tokens(aglog.query.total_tokens(
+        detail.input_tokens,
+        detail.cache_read_tokens,
+        detail.cache_write_tokens,
+        detail.output_tokens,
+    ))
+    let in_s = format_compact_tokens(detail.input_tokens)
+    let cr_s = format_compact_tokens(detail.cache_read_tokens)
+    let cw_s = format_compact_tokens(detail.cache_write_tokens)
+    let out_s = format_compact_tokens(detail.output_tokens)
+    "tok: $total (in $in_s cr $cr_s cw $cw_s out $out_s)"
+}
+
+priv fn turn_header_line(turn: aglog.query.ShowTurn) -> str {
+    let ts = if turn.timestamp.is_empty() { "-" } else { turn.timestamp }
+    let out = "[${turn.seq}] ${turn.role} $ts"
+    if !turn.model.is_empty() {
+        out.push(" (${turn.model})")
+    }
+    if turn.is_sidechain {
+        out.push(" [sidechain]")
+    }
+    out
+}
+
+/// Declare the 2-pane TUI layout, routing all external log fields through `v.text_untrusted`.
+pub fn draw_tui(mut s: TuiState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme()
+    let total_sessions = s.visible_sessions.len()
+    let count_unit = if total_sessions == 1 { "session" } else { "sessions" }
+    let sub_tag = if s.include_subagents { " | +sub" } else { "" }
+    let top_right = "$total_sessions $count_unit | h:${s.harness.label()} | d:${s.date_label()}$sub_tag"
+    let max_rows = if v.rows > LEFT_CHROME_ROWS { (v.rows - LEFT_CHROME_ROWS).to_u64() } else { 1u64 }
+    if total_sessions == 0 {
+        s.selected_idx = 0
+        s.list_scroll = 0
+    } else {
+        if s.selected_idx >= total_sessions {
+            s.selected_idx = total_sessions - 1
+        }
+        if s.selected_idx < s.list_scroll {
+            s.list_scroll = s.selected_idx
+        } else if s.selected_idx >= s.list_scroll + max_rows {
+            s.list_scroll = s.selected_idx - max_rows + 1
+        }
+    }
+    let start = s.list_scroll
+    let end = std.num.min(total_sessions, start + max_rows)
+
+    v.col(.{ width: .Fill, height: .Fill, background: th.base }) { v =>
+        tui.kit.status_bar(mut v, "top_bar", "aglog tui", top_right)
+        v.row(.{ width: .Fill, height: .Fill, gap: 1 }) { v =>
+            let left_focused = v.is_focused(s.search_id) || v.is_focused(s.project_id)
+            let left_border = if left_focused { th.border_focus } else { th.border }
+            v.col_keyed("left_pane", .{ width: .percent(42), height: .Fill, border: .Rounded, border_color: left_border, padding: .x(1) }) { v =>
+                v.row(.{ width: .Fill, height: .fixed(1), align: .Center }) { v =>
+                    v.text("Search:  ", .{ foreground: th.quiet.foreground, width: .fixed(9), height: .fixed(1) })
+                    tui.text_input_themed(mut v, "search_input", mut s.search_input, "fuzzy or FTS5...", .{ width: .Fill, height: .fixed(1) })
+                    s.search_id = v.last_id()
+                }
+                v.row(.{ width: .Fill, height: .fixed(1), align: .Center }) { v =>
+                    v.text("Project: ", .{ foreground: th.quiet.foreground, width: .fixed(9), height: .fixed(1) })
+                    tui.text_input_themed(mut v, "project_input", mut s.project_input, "cwd substr...", .{ width: .Fill, height: .fixed(1) })
+                    s.project_id = v.last_id()
+                }
+                v.row(.{ width: .Fill, height: .fixed(1), gap: 1, align: .Center }) { v =>
+                    let sub_state = if s.include_subagents { "on" } else { "off" }
+                    v.box_keyed("pill_harness", .{ background: th.raised, padding: tui.Insets.zero() }) { v =>
+                        v.text("h:${s.harness.label()}", .{ foreground: th.accent.foreground, background: th.raised, height: .fixed(1) })
+                    }
+                    v.on_click(.CycleHarness)
+                    v.box_keyed("pill_date", .{ background: th.raised, padding: tui.Insets.zero() }) { v =>
+                        v.text("d:${s.date_label()}", .{ foreground: th.accent.foreground, background: th.raised, height: .fixed(1) })
+                    }
+                    v.on_click(.CycleDate)
+                    v.box_keyed("pill_sub", .{ background: th.raised, padding: tui.Insets.zero() }) { v =>
+                        v.text("sub:$sub_state", .{ foreground: th.accent.foreground, background: th.raised, height: .fixed(1) })
+                    }
+                    v.on_click(.ToggleSubagents)
+                }
+                v.divider(.{ foreground: th.border })
+                v.col_keyed("session_list", .{ width: .Fill, height: .Fill, clip: true }) { v =>
+                    if !s.status_error.is_empty() && total_sessions == 0 {
+                        v.text_untrusted(s.status_error, .{ foreground: th.danger.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                    } else if total_sessions == 0 {
+                        v.text("No matching sessions.", .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                    } else {
+                        for idx in start..end {
+                            v.indexed(idx) { v =>
+                                let is_sel = idx == s.selected_idx
+                                let row_bg = if is_sel { th.selected } else { th.base }
+                                let row_fg = if is_sel { th.title.foreground } else { th.text.foreground }
+                                let label = session_row_label(s.visible_sessions[idx], is_sel)
+                                v.row_keyed("row", .{ width: .Fill, height: .fixed(1), background: row_bg, selected: is_sel }) { v =>
+                                    v.text_untrusted(label, .{ foreground: row_fg, background: row_bg, width: .Fill, height: .fixed(1), cut: .Right, bold: is_sel })
+                                }
+                                v.on_click(.SelectSession { index: idx })
+                            }
+                        }
+                    }
+                }
+            }
+
+            let right_id = v.child_id("right_pane")
+            let right_border = if v.is_focused(right_id) { th.border_focus } else { th.border }
+            v.col_keyed("right_pane", .{ width: .Fill, height: .Fill, border: .Rounded, border_color: right_border, padding: .x(1), focusable: true }) { v =>
+                s.preview_id = v.scope_id()
+                match s.preview {
+                    .None => {
+                        if !s.status_error.is_empty() {
+                            v.text_untrusted(s.status_error, .{ foreground: th.danger.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        } else {
+                            v.text("Select a session to preview.", .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        }
+                    }
+                    .Some(res) => {
+                        let d = res.session
+                        v.text_untrusted(preview_title(res), .{ foreground: th.title.foreground, width: .Fill, height: .fixed(1), cut: .Right, bold: true })
+                        v.text_untrusted(session_meta_line(d), .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        v.text_untrusted(session_model_line(d), .{ foreground: th.accent.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        v.text_untrusted(session_token_line(d), .{ foreground: th.accent.foreground, width: .Fill, height: .fixed(1), cut: .Right })
+                        v.divider(.{ foreground: th.border })
+                        v.scroll("preview_scroll", .{ width: .Fill, height: .Fill, offset_y: s.preview_scroll, scrollbar: true }) { v =>
+                            let n_turns = res.turns.len()
+                            let shown_turns = std.num.min(n_turns, MAX_PREVIEW_TURNS)
+                            if shown_turns == 0 {
+                                v.text("No visible messages in this session.", .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1) })
+                            } else {
+                                for ti in 0..shown_turns {
+                                    if ti > 0 {
+                                        v.spacer(.fixed(1), .fixed(1))
+                                    }
+                                    let turn = res.turns[ti]
+                                    let hdr_fg = if turn.role == "user" { th.ok.foreground } else { th.link.foreground }
+                                    v.text_untrusted(turn_header_line(turn), .{ foreground: hdr_fg, width: .Fill, height: .fixed(1), cut: .Right, bold: true })
+                                    v.text_untrusted(turn.content, .{ foreground: th.text.foreground, width: .Fill, wrap: true })
+                                }
+                                if n_turns > shown_turns {
+                                    v.text("... truncated to first ${MAX_PREVIEW_TURNS} of $n_turns turns", .{ foreground: th.quiet.foreground, width: .Fill, height: .fixed(1) })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let hints: Vec<tui.kit.KeyHint> = [
+            tui.kit.KeyHint { key: "Tab", label: "pane" },
+            tui.kit.KeyHint { key: "Up/Dn", label: "move" },
+            tui.kit.KeyHint { key: "PgUp/Dn", label: "scroll" },
+            tui.kit.KeyHint { key: "^F/^D/^S", label: "filter" },
+            tui.kit.KeyHint { key: "Esc", label: "quit" },
+        ]
+        tui.kit.key_hints(mut v, "key_hints", hints)
+    }
+}
+
+/// Apply a routed widget message to `TuiState`.
+pub fn handle_msg(mut s: TuiState, msg: TuiMsg) -> tui.Action {
+    match msg {
+        .CycleHarness => {
+            s.harness = s.harness.next()
+            s.selected_idx = 0
+            s.list_scroll = 0
+            mark_sessions_dirty(mut s)
+            .Redraw
+        }
+        .CycleDate => {
+            s.date_preset = s.date_preset.next(has_custom_dates(s.custom_dates))
+            s.selected_idx = 0
+            s.list_scroll = 0
+            mark_sessions_dirty(mut s)
+            .Redraw
+        }
+        .ToggleSubagents => {
+            s.include_subagents = !s.include_subagents
+            s.selected_idx = 0
+            s.list_scroll = 0
+            mark_sessions_dirty(mut s)
+            .Redraw
+        }
+        .SelectSession { index } => {
+            if index < s.visible_sessions.len() && index != s.selected_idx {
+                s.selected_idx = index
+                s.preview_dirty = true
+                .Redraw
+            } else {
+                .None
+            }
+        }
+    }
+}
+
+priv fn paste_slice(rx: [u8], span: std.bytes.Span) -> str {
+    let start = span.off.to_u64()
+    let end = start.saturating_add(span.len.to_u64())
+    if start >= rx.len() || end > rx.len() {
+        ""
+    } else {
+        std.text.from_utf8_lossy(rx[start..end])
+    }
+}
+
+priv fn ctrl_letter(code: u32, mods: u8, lower: u32) -> bool {
+    let m = mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)
+    if m != terminal.MOD_CTRL {
+        return false
+    }
+    let upper = lower - 32
+    let ctrl_byte = lower - 96
+    code == lower || code == upper || code == ctrl_byte
+}
+
+/// Handle a terminal key, paste, or mouse event that was not consumed by a widget.
+pub fn handle_event(mut s: TuiState, focused: tui.Id, ev: terminal.Event, rx: [u8]) -> tui.Action {
+    if ev is terminal.Event.Mouse { kind, button: _, col: _, row: _, mods: _, sub_x: _, sub_y: _ } {
+        if kind == terminal.MOUSE_SCROLL_UP {
+            if focused == s.preview_id {
+                return if scroll_preview(mut s, -3) { .Redraw } else { .None }
+            }
+            return if move_selection(mut s, -1) { .Redraw } else { .None }
+        }
+        if kind == terminal.MOUSE_SCROLL_DOWN {
+            if focused == s.preview_id {
+                return if scroll_preview(mut s, 3) { .Redraw } else { .None }
+            }
+            return if move_selection(mut s, 1) { .Redraw } else { .None }
+        }
+        return .None
+    }
+
+    if ev is terminal.Event.Paste { span } {
+        let text = paste_slice(rx, span)
+        if text.is_empty() {
+            return .None
+        }
+        if focused == s.search_id {
+            if s.search_input.paste(text) {
+                s.search_dirty = true
+                s.selected_idx = 0
+                s.list_scroll = 0
+                return .Redraw
+            }
+        } else if focused == s.project_id {
+            if s.project_input.paste(text) {
+                s.selected_idx = 0
+                s.list_scroll = 0
+                mark_sessions_dirty(mut s)
+                return .Redraw
+            }
+        }
+        return .None
+    }
+
+    let terminal.Event.Key { code, mods, kind, key: _, us_key: _ } = ev else {
+        return .None
+    }
+    if kind == terminal.KEY_RELEASE {
+        return .None
+    }
+
+    if ctrl_letter(code, mods, 'c') || ctrl_letter(code, mods, 'q') || code == 3 {
+        return .Quit
+    }
+    if ctrl_letter(code, mods, 'f') {
+        return handle_msg(mut s, .CycleHarness)
+    }
+    if ctrl_letter(code, mods, 'd') {
+        return handle_msg(mut s, .CycleDate)
+    }
+    if ctrl_letter(code, mods, 's') {
+        return handle_msg(mut s, .ToggleSubagents)
+    }
+    if ctrl_letter(code, mods, 'n') {
+        return if move_selection(mut s, 1) { .Redraw } else { .None }
+    }
+    if ctrl_letter(code, mods, 'p') {
+        return if move_selection(mut s, -1) { .Redraw } else { .None }
+    }
+    if code == terminal.KEY_PAGE_UP {
+        return if scroll_preview(mut s, -(PREVIEW_SCROLL_STEP.to_i64())) { .Redraw } else { .None }
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        return if scroll_preview(mut s, PREVIEW_SCROLL_STEP.to_i64()) { .Redraw } else { .None }
+    }
+
+    if focused == s.search_id {
+        if code == terminal.KEY_UP {
+            return if move_selection(mut s, -1) { .Redraw } else { .None }
+        }
+        if code == terminal.KEY_DOWN {
+            return if move_selection(mut s, 1) { .Redraw } else { .None }
+        }
+        let act = s.search_input.handle_key(tui.KeyEvent { code, mods, kind })
+        return match act {
+            .Changed => {
+                s.search_dirty = true
+                s.selected_idx = 0
+                s.list_scroll = 0
+                .Redraw
+            }
+            .Submit => {
+                if !s.preview_id.is_none() {
+                    s.pending_focus = .Some(s.preview_id)
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .Cancel => {
+                if !s.search_input.is_empty() {
+                    s.search_input.clear()
+                    s.search_dirty = true
+                    s.selected_idx = 0
+                    s.list_scroll = 0
+                    .Redraw
+                } else {
+                    .Quit
+                }
+            }
+            _ => .None,
+        }
+    }
+
+    if focused == s.project_id {
+        if code == terminal.KEY_UP {
+            return if move_selection(mut s, -1) { .Redraw } else { .None }
+        }
+        if code == terminal.KEY_DOWN {
+            return if move_selection(mut s, 1) { .Redraw } else { .None }
+        }
+        let act = s.project_input.handle_key(tui.KeyEvent { code, mods, kind })
+        return match act {
+            .Changed => {
+                s.selected_idx = 0
+                s.list_scroll = 0
+                mark_sessions_dirty(mut s)
+                .Redraw
+            }
+            .Submit => {
+                if !s.preview_id.is_none() {
+                    s.pending_focus = .Some(s.preview_id)
+                    .Redraw
+                } else {
+                    .None
+                }
+            }
+            .Cancel => {
+                if !s.project_input.is_empty() {
+                    s.project_input.clear()
+                    s.selected_idx = 0
+                    s.list_scroll = 0
+                    mark_sessions_dirty(mut s)
+                    .Redraw
+                } else {
+                    .Quit
+                }
+            }
+            _ => .None,
+        }
+    }
+
+    if code == terminal.KEY_ESCAPE || (code == 'q' && mods == 0) {
+        return .Quit
+    }
+    if mods == 0 {
+        if code == '/' && !s.search_id.is_none() {
+            s.pending_focus = .Some(s.search_id)
+            return .Redraw
+        }
+        if code == 'h' {
+            return handle_msg(mut s, .CycleHarness)
+        }
+        if code == 'd' {
+            return handle_msg(mut s, .CycleDate)
+        }
+        if code == 's' {
+            return handle_msg(mut s, .ToggleSubagents)
+        }
+        if code == 'j' || code == terminal.KEY_DOWN {
+            if focused == s.preview_id {
+                return if scroll_preview(mut s, 1) { .Redraw } else { .None }
+            }
+            return if move_selection(mut s, 1) { .Redraw } else { .None }
+        }
+        if code == 'k' || code == terminal.KEY_UP {
+            if focused == s.preview_id {
+                return if scroll_preview(mut s, -1) { .Redraw } else { .None }
+            }
+            return if move_selection(mut s, -1) { .Redraw } else { .None }
+        }
+    }
+    .None
+}
+
+/// Apply any focus transfer requested by `handle_event` onto `rt`.
+pub fn apply_pending_focus(mut s: TuiState, mut rt: tui.Runtime<TuiMsg>) -> bool {
+    let .Some(target) = s.pending_focus else {
+        return false
+    }
+    s.pending_focus = .None
+    if target.is_none() {
+        return false
+    }
+    let changed = rt.focus.set(rt.view.decl, target)
+    rt.view.focused = rt.focus.current
+    if changed {
+        rt.mark_dirty()
+    }
+    changed
+}
+
+/// Run the interactive 2-pane TUI loop over a live TTY using the active `sql.Db`.
+pub fn run_live(cfg: TuiConfig) -> u8 needs { sql.Db, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let resolved_today: Option<std.time.Date> = match cfg.today {
+        .Some(d) => .Some(d),
+        .None => .Some(std.time.utc(std.sys.Clock.wall()).date),
+    }
+    let state = TuiState.new(TuiConfig { today: resolved_today, ..cfg.clone() })
+    let run_cfg = tui.RunConfig { title: "aglog" }
+
+    let h = tui.open_host(run_cfg)
+    if !h.is_tty() {
+        let _ = terminal.Host.close(move h)
+        std.sys.Stdio.eprintln("aglog: tui requires an interactive terminal (TTY)")
+        return 1u8
+    }
+    let ws = h.size()
+    let cols = if ws.ws_col > 0 { ws.ws_col } else { 80u16 }
+    let rows = if ws.ws_row > 0 { ws.ws_row } else { 24u16 }
+    let rt = tui.Runtime.new<TuiMsg>(cols, rows, ui.tokens.Theme.Dark, terminal.caps_from_env(), run_cfg)
+    rt.note_host_size(ws)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+
+    state.sync_from_db()
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(64)
+    let quit = false
+    let status: u8 = 0
+    let frame_dirty = true
+
+    while !quit && h.is_tty() {
+        if rt.modes.want != 0 {
+            if !h.apply(mut rt.modes) {
+                status = 1
+                break
+            }
+        }
+        if frame_dirty || rt.is_dirty() {
+            let now = h.now()
+            let _ = rt.render(now, |mut v| { draw_tui(mut state, mut v) })
+            if !rt.flush(mut h) {
+                status = 1
+                break
+            }
+            frame_dirty = false
+        }
+        let deadline = rt.keys.wait_deadline(0u64)
+        rt.compact_rx()
+        let ready = rt.poll_host(mut h, wch, deadline, mut scratch)
+        if ready < 0 {
+            status = 1
+            break
+        }
+        let input_ready = (ready & terminal.WAIT_INPUT) != 0 || rt.rx.len() > 0
+        let dl_due = !input_ready && rt.keys.deadline != 0 && (ready == 0 || h.now() >= rt.keys.deadline)
+        if input_ready || dl_due {
+            let ev_now = h.now()
+            events.clear()
+            rt.step_bytes(b"", ev_now, mut events)
+            h.sync_input_deadline(rt.keys.deadline)
+            for ev in events.view_of() {
+                if rt.layout_dirty {
+                    rt.paint_with_canvas(ev_now, |mut v| { draw_tui(mut state, mut v) }, |_d, _l, mut _g| {})
+                    frame_dirty = true
+                }
+                let routed = rt.route_event(ev)
+                let act: tui.Action = match routed {
+                    .Some(ix) => match rt.msg_at(ix) {
+                        .Some(m) => handle_msg(mut state, m),
+                        .None => .None,
+                    },
+                    .None => handle_event(mut state, rt.view.focused, ev, rt.rx.view_of()),
+                }
+                if apply_pending_focus(mut state, mut rt) {
+                    frame_dirty = true
+                }
+                state.sync_from_db()
+                match act {
+                    .Quit => {
+                        quit = true
+                        break
+                    }
+                    .Redraw => {
+                        rt.mark_dirty()
+                        frame_dirty = true
+                    }
+                    .None => {
+                        if rt.is_dirty() {
+                            frame_dirty = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let hc = terminal.Host.close(move h)
+    if hc != 0 { 1u8 } else { status }
+}

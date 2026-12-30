@@ -196,3 +196,48 @@ test "stats groups by day, harness, model, and project with date range and subag
         assert txt.contains("TOTAL")
     }
 }
+
+test "list_sessions orders newest first and filters by harness, project, dates, subagents, and FTS5" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let all = list_sessions(.{})?
+        assert all.len() == 2
+        assert all[0].id == "codex-beta-1"
+        assert all[0].first_prompt.contains("stats")
+        assert all[1].id == "claude-alpha-1"
+        assert all[1].first_prompt.contains("増分")
+
+        let with_sub = list_sessions(.{ include_subagents: true })?
+        assert with_sub.len() == 3
+
+        let by_h = list_sessions(.{ harness: .Some(.Claude) })?
+        assert by_h.len() == 1
+        assert by_h[0].id == "claude-alpha-1"
+
+        let by_proj = list_sessions(.{ project: .Some("OTHER"), include_subagents: true })?
+        assert by_proj.len() == 1
+        assert by_proj[0].id == "claude-alpha-2"
+
+        let .Ok(dr) = parse_date_range(.Some("2026-12-29"), .Some("2026-12-30")) else { assert false; return }
+        let by_date = list_sessions(.{ dates: dr })?
+        assert by_date.len() == 1
+        assert by_date[0].id == "codex-beta-1"
+
+        let by_jp = list_sessions(.{ query: .Some("増分") })?
+        assert by_jp.len() == 1
+        assert by_jp[0].id == "claude-alpha-1"
+
+        let by_en = list_sessions(.{ query: .Some("increm") })?
+        assert by_en.len() == 1
+        assert by_en[0].id == "claude-alpha-1"
+
+        let by_jp_sub = list_sessions(.{ query: .Some("増分"), include_subagents: true })?
+        assert by_jp_sub.len() == 2
+
+        let by_punct = list_sessions(.{ query: .Some("... !!!") })?
+        assert by_punct.is_empty()
+
+        assert total_tokens(100, 40, 10, 50) == 200
+    }
+}

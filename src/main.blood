@@ -1,4 +1,4 @@
-/// CLI entrypoint for `aglog` (`index`, `search`, `show`, `stats`).
+/// CLI entrypoint for `aglog` (`index`, `search`, `show`, `stats`, `tui`).
 namespace aglog
 
 @derive(cli.Command)
@@ -112,7 +112,35 @@ pub struct StatsArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer and search CLI")
+pub struct TuiArgs {
+    @cli.Command(help: "Initial harness filter (claude|codex|agy|agy-t3)")
+    harness: Option<str>,
+    @cli.Command(help: "Initial project cwd substring filter")
+    project: Option<str>,
+    @cli.Command(help: "Initial lower date bound (YYYY-MM-DD)")
+    since: Option<str>,
+    @cli.Command(help: "Initial upper date bound (YYYY-MM-DD)")
+    until: Option<str>,
+    @cli.Command(long: "include-subagents", help: "Include subagent sessions and sidechain messages")
+    include_subagents: bool,
+    @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before opening the TUI")
+    no_sync: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer, search CLI, and TUI")
 pub enum Cli {
     @cli.Command(help: "Incrementally index JSONL logs into SQLite")
     Index(IndexArgs),
@@ -122,6 +150,20 @@ pub enum Cli {
     Show(ShowArgs),
     @cli.Command(help: "Aggregate session, message, and token counts")
     Stats(StatsArgs),
+    @cli.Command(help: "Open the interactive 2-pane session browser")
+    Tui(TuiArgs),
+}
+
+/// Result of dispatching one CLI command without requiring terminal raw-mode services.
+@derive(Eq, Show)
+pub enum CliOutcome {
+    Done { code: u8 },
+    LaunchTui {
+        db_path: str,
+        sources: aglog.discover.SourceConfig,
+        no_sync: bool,
+        cfg: aglog.tui.TuiConfig,
+    },
 }
 
 priv fn format_report(report: aglog.domain.IndexReport, as_json: bool) -> str {
@@ -391,20 +433,77 @@ priv fn run_stats(move args: StatsArgs) -> u8 needs { std.sys.Fs, std.sys.Env, s
     }
 }
 
-/// Execute CLI commands without spawning subprocesses or accessing the network.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+priv fn prepare_tui(move args: TuiArgs) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let harness = match parse_harness_opt(args.harness) {
+        .Ok(h) => h,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return .Done { code: 2 }
+        }
+    }
+    let dates = match aglog.query.parse_date_range(args.since, args.until) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return .Done { code: 2 }
+        }
+    }
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
+        return .Done { code: 1 }
+    }
+    let sources = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
+    .LaunchTui {
+        db_path,
+        sources,
+        no_sync: args.no_sync,
+        cfg: aglog.tui.TuiConfig {
+            initial_harness: harness,
+            initial_project: args.project,
+            initial_dates: dates,
+            include_subagents: args.include_subagents,
+        },
+    }
+}
+
+priv fn run_tui_live(
+    db_path: str,
+    sources: aglog.discover.SourceConfig,
+    no_sync: bool,
+    cfg: aglog.tui.TuiConfig,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            prepare_db(sources, no_sync)?
+            aglog.tui.run_live(cfg)
+        }
+    }
+    match res {
+        .Ok(code) => code,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("aglog: tui failed: $e")
+            1
+        }
+    }
+}
+
+/// Execute CLI dispatch without terminal host, subprocess, or network capabilities.
+pub fn run_cli_step(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
     let parsed = try cli.parse_versioned<Cli>("aglog", "0.1.0", args)
     match move parsed {
-        .Ok(.Index(idx)) => run_index(move idx),
-        .Ok(.Search(sr)) => run_search(move sr),
-        .Ok(.Show(sh)) => run_show(move sh),
-        .Ok(.Stats(st)) => run_stats(move st),
-        .Err(u) => cli.report(move u),
+        .Ok(.Index(idx)) => .Done { code: run_index(move idx) },
+        .Ok(.Search(sr)) => .Done { code: run_search(move sr) },
+        .Ok(.Show(sh)) => .Done { code: run_show(move sh) },
+        .Ok(.Stats(st)) => .Done { code: run_stats(move st) },
+        .Ok(.Tui(t)) => prepare_tui(move t),
+        .Err(u) => .Done { code: cli.report(move u) },
     }
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        run_cli(std.os.args())
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        match run_cli_step(std.os.args()) {
+            .Done { code } => code,
+            .LaunchTui { db_path, sources, no_sync, cfg } => run_tui_live(db_path, sources, no_sync, cfg),
+        }
     }
 }
