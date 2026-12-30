@@ -4,7 +4,7 @@ namespace aglog.query
 /// Validated search hit limit bound (`1..=10_000`).
 pub type SearchLimit = u64 where self >= 1u64 && self <= 10_000u64
 
-/// Clamp a raw limit value into `SearchLimit`.
+/// Clamp `v` into `1..=10_000` (`0` becomes `1`, values above `10_000` become `10_000`).
 pub fn clamp_limit(v: u64) -> SearchLimit {
     if v < 1u64 {
         return SearchLimit(1u64)

@@ -1,4 +1,4 @@
-/// CLI parsing and end-to-end `aglog index` tests using `MemFs` and `Stdio.Capture`.
+/// CLI parsing and end-to-end `index`, `search`, `show`, and `stats` tests using `MemFs` and `Stdio.Capture`.
 namespace aglog
 
 test "cli parses index flags and overrides" {
@@ -208,7 +208,6 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             "--agy-t3-dir", "/fx/none",
         ]
 
-        // 1. Fresh DB auto-syncs on `search`.
         provide { std.sys.Stdio.Capture } {
             let args: Vec<str> = ["search", "増分", "--json"]
             for a in common { args.push(a.clone()) }
@@ -218,7 +217,6 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert sr.hits[0].session_id == "s1"
         }
 
-        // 2. Append a new turn; `--no-sync` misses it, default auto-sync finds it.
         std.sys.Clock.Test.advance(std.time.seconds(5))
         let fd = std.sys.Fs.open(claude_file, .Append)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -243,7 +241,6 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert sr.count == 1
         }
 
-        // 3. `show` truncates with `--max-chars` and exposes child subagents with `--include-subagents`.
         provide { std.sys.Stdio.Capture } {
             let args: Vec<str> = ["show", "s1", "--max-chars", "4", "--include-subagents", "--no-sync", "--json"]
             for a in common { args.push(a.clone()) }
@@ -257,7 +254,6 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert sh.subagents[0].id == "s1:agent:a1"
         }
 
-        // 4. `stats` aggregates by harness and day with subagent toggle.
         provide { std.sys.Stdio.Capture } {
             let args: Vec<str> = ["stats", "--by", "harness", "--no-sync", "--json"]
             for a in common { args.push(a.clone()) }
