@@ -12,9 +12,18 @@ Install Blood `v0.0.27` locally through `mise.toml`.
 mise trust && mise install
 ```
 
+## Commands
+
+```sh
+aglog index [--full] [--json]
+aglog search [QUERY] [--harness claude|codex|agy|agy-t3] [--project SUBSTR] [--model SUBSTR] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--include-subagents] [--limit N] [--no-sync] [--json]
+aglog show <SESSION_ID> [--max-chars N] [--include-subagents] [--no-sync] [--json]
+aglog stats [--by day|harness|model|project] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--include-subagents] [--no-sync] [--json]
+```
+
 ## Status
 
-Milestone 1 is complete (package foundation, Claude/Codex/Antigravity JSONL parsers, `bsqlite` incremental indexer with CJK bigram FTS5, `verify` idempotency tests, and `aglog index`). Milestone 2 (`search`, `show`, `stats`) is next.
+Milestone 2 is complete (`index`, `search`, `show`, `stats` with `--json`, automatic incremental sync, and `--no-sync`). Milestone 3 (`aglog tui` and OSS readiness checks) is next.
 
 ## License
 

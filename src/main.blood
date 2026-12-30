@@ -1,4 +1,4 @@
-/// CLI entrypoint for `aglog` (Milestone 1: `aglog index`).
+/// CLI entrypoint for `aglog` (`index`, `search`, `show`, `stats`).
 namespace aglog
 
 @derive(cli.Command)
@@ -22,10 +22,106 @@ pub struct IndexArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer")
+pub struct SearchArgs {
+    @cli.Command(positional: true, help: "Full-text search query")
+    query: Option<str>,
+    @cli.Command(help: "Filter by harness (claude|codex|agy|agy-t3)")
+    harness: Option<str>,
+    @cli.Command(help: "Filter by project cwd substring")
+    project: Option<str>,
+    @cli.Command(help: "Filter by model substring")
+    model: Option<str>,
+    @cli.Command(help: "Include messages on or after YYYY-MM-DD")
+    since: Option<str>,
+    @cli.Command(help: "Include messages on or before YYYY-MM-DD")
+    until: Option<str>,
+    @cli.Command(long: "include-subagents", help: "Include subagent and sidechain messages")
+    include_subagents: bool,
+    @cli.Command(help: "Maximum number of matching messages (default 20)")
+    limit: Option<u64>,
+    @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before querying")
+    no_sync: bool,
+    @cli.Command(help: "Print results as JSON")
+    json: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct ShowArgs {
+    @cli.Command(positional: true, help: "Session ID or unique prefix (4+ chars)")
+    session_id: str,
+    @cli.Command(long: "max-chars", help: "Truncate each turn content to N characters")
+    max_chars: Option<u64>,
+    @cli.Command(long: "include-subagents", help: "Include sidechain turns and child subagent summary")
+    include_subagents: bool,
+    @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before querying")
+    no_sync: bool,
+    @cli.Command(help: "Print session as JSON")
+    json: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
+pub struct StatsArgs {
+    @cli.Command(help: "Group totals by day|harness|model|project (default harness)")
+    by: Option<str>,
+    @cli.Command(help: "Include sessions on or after YYYY-MM-DD")
+    since: Option<str>,
+    @cli.Command(help: "Include sessions on or before YYYY-MM-DD")
+    until: Option<str>,
+    @cli.Command(long: "include-subagents", help: "Include subagent sessions")
+    include_subagents: bool,
+    @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before querying")
+    no_sync: bool,
+    @cli.Command(help: "Print stats as JSON")
+    json: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer and search CLI")
 pub enum Cli {
     @cli.Command(help: "Incrementally index JSONL logs into SQLite")
     Index(IndexArgs),
+    @cli.Command(help: "Search indexed Japanese and English messages")
+    Search(SearchArgs),
+    @cli.Command(help: "Show metadata and turns for one session")
+    Show(ShowArgs),
+    @cli.Command(help: "Aggregate session, message, and token counts")
+    Stats(StatsArgs),
 }
 
 priv fn format_report(report: aglog.domain.IndexReport, as_json: bool) -> str {
@@ -38,6 +134,20 @@ priv fn format_report(report: aglog.domain.IndexReport, as_json: bool) -> str {
     }
 }
 
+priv fn encode_json_line<T: std.Json>(val: T) -> str {
+    let s = std.json.encode(val)
+    s.push("\n")
+    s
+}
+
+priv fn emit_out(text: str) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(text)) is .Err(_) {
+        1
+    } else {
+        0
+    }
+}
+
 priv fn ensure_parent_dir(db_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     if (try std.path.parent(db_path)) is .Ok(parent) {
         if !parent.is_empty() && parent != "." {
@@ -46,22 +156,72 @@ priv fn ensure_parent_dir(db_path: str) needs { std.sys.Fs } fails { std.sys.IoE
     }
 }
 
-priv fn run_index(move args: IndexArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let .Some(db_path) = aglog.discover.default_db_path(args.db_path) else {
+priv fn resolve_ready_db_path(override_path: Option<str>) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let .Some(db_path) = aglog.discover.default_db_path(override_path) else {
         std.sys.Stdio.eprintln("aglog: could not determine index db path; set --db-path, AGLOG_DB_PATH, XDG_CACHE_HOME, or HOME")
-        return 1
+        return .None
     }
     if (try ensure_parent_dir(db_path)) is .Err(e) {
         std.sys.Stdio.eprintln("aglog: failed to create index directory for ${e.path}")
+        return .None
+    }
+    .Some(db_path)
+}
+
+priv fn resolve_sources(
+    move claude_dir: Option<str>,
+    move codex_dir: Option<str>,
+    move codex_index: Option<str>,
+    move agy_dir: Option<str>,
+    move agy_t3_dir: Option<str>,
+) -> aglog.discover.SourceConfig needs { std.sys.Env } {
+    aglog.discover.SourceConfig.resolve(.{
+        claude_dir,
+        codex_dir,
+        codex_index_path: codex_index,
+        agy_dir,
+        agy_t3_dir,
+    })
+}
+
+priv fn prepare_db(
+    cfg: aglog.discover.SourceConfig,
+    no_sync: bool,
+) needs { std.sys.Fs, std.sys.Clock, sql.Db } fails { sql.Error } {
+    if no_sync {
+        aglog.db.init_schema()?
+    } else {
+        let _ = aglog.indexer.sync(cfg, .{})?
+    }
+}
+
+priv fn parse_harness_opt(raw: Option<str>) -> Result<Option<aglog.domain.Harness>, str> {
+    match raw {
+        .None => .Ok(.None),
+        .Some(s) if s.is_empty() => .Ok(.None),
+        .Some(s) => match aglog.domain.Harness.from_str(s) {
+            .Some(h) => .Ok(.Some(h)),
+            .None => .Err("invalid --harness '$s'; expected claude, codex, agy, or agy-t3"),
+        },
+    }
+}
+
+priv fn parse_group_by_opt(raw: Option<str>) -> Result<aglog.query.StatsGroupBy, str> {
+    match raw {
+        .None => .Ok(.Harness),
+        .Some(s) if s.is_empty() => .Ok(.Harness),
+        .Some(s) => match aglog.query.StatsGroupBy.from_str(s) {
+            .Some(g) => .Ok(g),
+            .None => .Err("invalid --by '$s'; expected day, harness, model, or project"),
+        },
+    }
+}
+
+priv fn run_index(move args: IndexArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
         return 1
     }
-    let cfg = aglog.discover.SourceConfig.resolve(.{
-        claude_dir: args.claude_dir,
-        codex_dir: args.codex_dir,
-        codex_index_path: args.codex_index,
-        agy_dir: args.agy_dir,
-        agy_t3_dir: args.agy_t3_dir,
-    })
+    let cfg = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
     let opts = aglog.indexer.SyncOptions { full: args.full }
     let res = try {
         provide { sql.sqlite.Open(db_path, .{}) } {
@@ -69,15 +229,163 @@ priv fn run_index(move args: IndexArgs) -> u8 needs { std.sys.Fs, std.sys.Env, s
         }
     }
     match res {
-        .Ok(report) => {
-            let line = format_report(report, args.json)
-            if (try std.sys.Stdio.write_out(line)) is .Err(_) {
-                return 1
-            }
-            0
-        }
+        .Ok(report) => emit_out(format_report(report, args.json)),
         .Err(e) => {
             std.sys.Stdio.eprintln("aglog: index failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_search(move args: SearchArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let harness = match parse_harness_opt(args.harness) {
+        .Ok(h) => h,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let dates = match aglog.query.parse_date_range(args.since, args.until) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let limit = match args.limit {
+        .None => aglog.query.SearchLimit(20),
+        .Some(0) => {
+            std.sys.Stdio.eprintln("aglog: --limit must be at least 1")
+            return 2
+        }
+        .Some(n) => aglog.query.clamp_limit(n),
+    }
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
+        return 1
+    }
+    let cfg = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
+    let filter = aglog.query.SearchFilter {
+        query: args.query,
+        harness,
+        project: args.project,
+        model: args.model,
+        dates,
+        include_subagents: args.include_subagents,
+        limit,
+    }
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            prepare_db(cfg, args.no_sync)?
+            aglog.query.search(filter)?
+        }
+    }
+    match res {
+        .Ok(sr) => {
+            let text = if args.json { encode_json_line(sr) } else { aglog.query.format_search(sr) }
+            emit_out(text)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("aglog: search failed: $e")
+            1
+        }
+    }
+}
+
+priv fn run_show(move args: ShowArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    if args.session_id.is_empty() {
+        std.sys.Stdio.eprintln("aglog: session id must not be empty")
+        return 2
+    }
+    if args.max_chars is .Some(0) {
+        std.sys.Stdio.eprintln("aglog: --max-chars must be at least 1")
+        return 2
+    }
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
+        return 1
+    }
+    let cfg = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
+    let opts = aglog.query.ShowOptions {
+        session_id: args.session_id,
+        max_chars: args.max_chars,
+        include_subagents: args.include_subagents,
+    }
+    let out_res: Option<aglog.query.ShowResult> = .None
+    let err_msg = ""
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            prepare_db(cfg, args.no_sync)?
+            try {
+                Option.Some(aglog.query.show(opts)?)
+            } catch {
+                aglog.query.ShowError.NotFound { session_id } => {
+                    err_msg = "aglog: session not found: $session_id"
+                    .None
+                }
+                aglog.query.ShowError.Ambiguous { prefix } => {
+                    err_msg = "aglog: ambiguous session prefix: $prefix"
+                    .None
+                }
+                _ => ?
+            }
+        }
+    } catch {
+        e => {
+            err_msg = "aglog: show failed: $e"
+            .None
+        }
+    }
+    if res is .Some(sr) {
+        out_res = .Some(move sr)
+    }
+    match out_res {
+        .Some(sr) => {
+            let text = if args.json { encode_json_line(sr) } else { aglog.query.format_show(sr) }
+            emit_out(text)
+        }
+        .None => {
+            std.sys.Stdio.eprintln(err_msg)
+            1
+        }
+    }
+}
+
+priv fn run_stats(move args: StatsArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let group_by = match parse_group_by_opt(args.by) {
+        .Ok(g) => g,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let dates = match aglog.query.parse_date_range(args.since, args.until) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
+        return 1
+    }
+    let cfg = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
+    let filter = aglog.query.StatsFilter {
+        group_by,
+        dates,
+        include_subagents: args.include_subagents,
+    }
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            prepare_db(cfg, args.no_sync)?
+            aglog.query.stats(filter)?
+        }
+    }
+    match res {
+        .Ok(sr) => {
+            let text = if args.json { encode_json_line(sr) } else { aglog.query.format_stats(sr) }
+            emit_out(text)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("aglog: stats failed: $e")
             1
         }
     }
@@ -88,6 +396,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.St
     let parsed = try cli.parse_versioned<Cli>("aglog", "0.1.0", args)
     match move parsed {
         .Ok(.Index(idx)) => run_index(move idx),
+        .Ok(.Search(sr)) => run_search(move sr),
+        .Ok(.Show(sh)) => run_show(move sh),
+        .Ok(.Stats(st)) => run_stats(move st),
         .Err(u) => cli.report(move u),
     }
 }
