@@ -1,5 +1,12 @@
-/// CLI parsing and end-to-end `index`, `search`, `show`, and `stats` tests using `MemFs` and `Stdio.Capture`.
+/// CLI parsing and end-to-end `index`, `search`, `show`, `stats`, and `tui` dispatch tests using `MemFs` and `Stdio.Capture`.
 namespace aglog
+
+priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    match run_cli_step(args) {
+        .Done { code } => code,
+        .LaunchTui { .. } => 0,
+    }
+}
 
 test "cli parses index flags and overrides" {
     let parsed = cli.parse_versioned<Cli>(
@@ -274,5 +281,45 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert st.buckets.len() == 1
             assert st.buckets[0].key == "2026-12-30"
         }
+    }
+}
+
+test "cli parses tui flags, rejects invalid options, and returns LaunchTui config" {
+    let p_tui = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["tui", "--harness", "claude", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--no-sync"],
+    )?
+    let .Tui(ta) = p_tui else { assert false; return }
+    assert ta.harness == .Some("claude")
+    assert ta.project == .Some("aglog")
+    assert ta.since == .Some("2026-12-01")
+    assert ta.until == .Some("2026-12-31")
+    assert ta.include_subagents
+    assert ta.no_sync
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        assert run_cli_step(["tui", "--harness", "invalid"]) == .Done { code: 2 }
+        assert run_cli_step(["tui", "--since", "bad-date"]) == .Done { code: 2 }
+
+        let outcome = run_cli_step([
+            "tui",
+            "--harness", "agy-t3",
+            "--project", "aglog",
+            "--since", "2026-12-01",
+            "--until", "2026-12-30",
+            "--include-subagents",
+            "--no-sync",
+            "--db-path", "/cache/aglog/tui.db",
+        ])
+        let .LaunchTui { db_path, sources: _, no_sync, cfg } = outcome else { assert false; return }
+        assert db_path == "/cache/aglog/tui.db"
+        assert no_sync
+        assert cfg.initial_harness == .Some(.AgyT3)
+        assert cfg.initial_project == .Some("aglog")
+        assert cfg.initial_dates.since == .Some("2026-12-01")
+        assert cfg.initial_dates.until_raw == .Some("2026-12-30")
+        assert cfg.initial_dates.until_exclusive == .Some("2026-12-31")
+        assert cfg.include_subagents
     }
 }
