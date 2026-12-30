@@ -119,19 +119,16 @@ test "search combines fuzzy picker matching and Japanese FTS5 content search" {
         let _ = app.draw { v => draw_tui(mut state, mut v) }
         assert app.rt.view.focused == state.search_id
 
-        // Fuzzy query matches title `Release Notes`.
         type_str(mut app, mut state, "rlsnts")
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-codex-1"
         assert app.contains("gpt-6.2-sol")
 
-        // Clear via Escape (does not quit while query is non-empty).
         let act_clear = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, b"")
         assert act_clear == .Redraw
         assert state.search_input.is_empty()
         assert state.visible_sessions.len() == 2
 
-        // Japanese body query hits `sess-claude-1` via FTS5.
         type_str(mut app, mut state, "増分インデックス")
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-claude-1"
@@ -147,7 +144,6 @@ test "harness, date preset, project, and subagent filters update visible session
         let app = tui.TestApp.new<TuiMsg>(120, 36)
         let _ = app.draw { v => draw_tui(mut state, mut v) }
 
-        // Cycle harness: All -> Claude -> Codex.
         let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
         assert state.harness == .Claude
         assert state.visible_sessions.len() == 1
@@ -158,7 +154,6 @@ test "harness, date preset, project, and subagent filters update visible session
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-codex-1"
 
-        // Reset harness to All via remaining cycle clicks.
         let _ = handle_msg(mut state, .CycleHarness)
         let _ = handle_msg(mut state, .CycleHarness)
         let _ = handle_msg(mut state, .CycleHarness)
@@ -166,13 +161,11 @@ test "harness, date preset, project, and subagent filters update visible session
         assert state.harness == .All
         assert state.visible_sessions.len() == 2
 
-        // Cycle date: All -> Today (`2026-12-30`) keeps only `sess-claude-1`.
         let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
         assert state.date_preset == .Today
         assert state.visible_sessions.len() == 1
         assert state.visible_sessions[0].id == "sess-claude-1"
 
-        // Reset date back to All by toggling through Last7d, Last30d, All.
         let _ = handle_msg(mut state, .CycleDate)
         let _ = handle_msg(mut state, .CycleDate)
         let _ = handle_msg(mut state, .CycleDate)
@@ -180,12 +173,10 @@ test "harness, date preset, project, and subagent filters update visible session
         assert state.date_preset == .All
         assert state.visible_sessions.len() == 2
 
-        // Toggle subagents on -> 3 sessions.
         let _ = step_event(mut app, mut state, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
         assert state.include_subagents
         assert state.visible_sessions.len() == 3
 
-        // Focus project input (Tab once from search_input) and filter to `other`.
         let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
         assert app.rt.view.focused == state.project_id
         type_str(mut app, mut state, "other")
