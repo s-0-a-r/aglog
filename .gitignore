@@ -1,0 +1,5 @@
+aglog
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
