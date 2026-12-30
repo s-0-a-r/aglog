@@ -1,0 +1,643 @@
+/// Read queries, filters, aggregations, and human-readable formatters for `aglog`.
+namespace aglog.query
+
+/// Validated search hit limit bound (`1..=10_000`).
+pub type SearchLimit = u64 where self >= 1u64 && self <= 10_000u64
+
+/// Clamp `v` into `1..=10_000` (`0` becomes `1`, values above `10_000` become `10_000`).
+pub fn clamp_limit(v: u64) -> SearchLimit {
+    if v < 1u64 {
+        return SearchLimit(1u64)
+    }
+    SearchLimit.check(v) ?? SearchLimit(10_000u64)
+}
+
+/// Grouping dimension for `aglog stats`.
+@derive(Copy, Eq, Show)
+pub enum StatsGroupBy {
+    Day,
+    Harness,
+    Model,
+    Project,
+}
+
+pub fn StatsGroupBy.as_str(g: StatsGroupBy) -> str {
+    match g {
+        .Day => "day",
+        .Harness => "harness",
+        .Model => "model",
+        .Project => "project",
+    }
+}
+
+pub fn StatsGroupBy.from_str(s: str) -> Option<StatsGroupBy> {
+    match s {
+        "day" => .Some(.Day),
+        "harness" => .Some(.Harness),
+        "model" => .Some(.Model),
+        "project" => .Some(.Project),
+        _ => .None,
+    }
+}
+
+/// Validated inclusive calendar date bounds (`until_exclusive` is `until + 1 day`).
+@derive(Eq, Show)
+pub struct DateRange {
+    pub since: Option<str> = .None,
+    pub until_raw: Option<str> = .None,
+    pub until_exclusive: Option<str> = .None,
+}
+
+/// Validate optional `YYYY-MM-DD` bounds and reject inverted ranges.
+pub fn parse_date_range(since: Option<str>, until: Option<str>) -> Result<DateRange, str> {
+    let parsed_since: Option<std.time.Date> = match since {
+        .Some(raw) if !raw.is_empty() => match try std.time.parse_date(raw) {
+            .Ok(d) => .Some(d),
+            .Err(_) => return .Err("invalid --since date '$raw'; expected YYYY-MM-DD"),
+        },
+        _ => .None,
+    }
+    let parsed_until: Option<std.time.Date> = match until {
+        .Some(raw) if !raw.is_empty() => match try std.time.parse_date(raw) {
+            .Ok(d) => .Some(d),
+            .Err(_) => return .Err("invalid --until date '$raw'; expected YYYY-MM-DD"),
+        },
+        _ => .None,
+    }
+    let since_s: Option<str> = match parsed_since {
+        .Some(d) => .Some(std.time.format_date(d)),
+        .None => .None,
+    }
+    let (until_raw, until_exclusive): (Option<str>, Option<str>) = match parsed_until {
+        .Some(d) => {
+            let cur = std.time.format_date(d)
+            let next = std.time.format_date(std.time.add_days(d, 1))
+            (.Some(cur), .Some(next))
+        }
+        .None => (.None, .None),
+    }
+    match (since_s, until_raw) {
+        (.Some(a), .Some(b)) if a > b => return .Err("--since '$a' must be on or before --until '$b'"),
+        _ => (),
+    }
+    .Ok(DateRange {
+        since: since_s,
+        until_raw,
+        until_exclusive,
+    })
+}
+
+/// Errors raised when resolving a session ID for `aglog show`.
+@derive(Eq, Show)
+pub enum ShowError {
+    NotFound { session_id: str },
+    Ambiguous { prefix: str },
+}
+
+/// Filter parameters for `search`.
+@derive(Eq, Show)
+pub struct SearchFilter {
+    pub query: Option<str> = .None,
+    pub harness: Option<aglog.domain.Harness> = .None,
+    pub project: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub dates: DateRange = DateRange {},
+    pub include_subagents: bool = false,
+    pub limit: SearchLimit = 20,
+}
+
+@derive(sql.Row)
+priv struct SearchRow {
+    message_id: i64,
+    session_id: str,
+    seq: i64,
+    harness: str,
+    role: str,
+    timestamp: str,
+    cwd: str,
+    title: str,
+    model: str,
+    is_subagent: i64,
+    content: str,
+}
+
+/// One matching message returned by `search`.
+@derive(std.Json, Eq, Show)
+pub struct SearchHit {
+    pub message_id: i64,
+    pub session_id: str,
+    pub seq: i64,
+    pub harness: str,
+    pub role: str,
+    pub timestamp: str,
+    pub cwd: str,
+    pub title: str,
+    pub model: str,
+    pub is_subagent: bool,
+    pub content: str,
+}
+
+/// Output payload for `aglog search`.
+@derive(std.Json, Eq, Show)
+pub struct SearchResult {
+    pub query: str,
+    pub count: u64,
+    pub elapsed_ms: u64,
+    pub hits: Vec<SearchHit>,
+}
+
+/// Run full-text and metadata-filtered message search.
+pub fn search(filter: SearchFilter) -> SearchResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let timer = std.time.Timer.start()
+    let raw_query = match filter.query {
+        .Some(q) => q.trim(),
+        .None => "",
+    }
+    let query_sql = ""
+    let params: Vec<sql.Val> = []
+    if !raw_query.is_empty() {
+        let .Some(fts_query) = aglog.normalize.build_fts_query(raw_query) else {
+            return SearchResult {
+                query: raw_query,
+                count: 0,
+                elapsed_ms: timer.elapsed_ms(),
+                hits: [],
+            }
+        }
+        query_sql = "SELECT m.id AS message_id, m.session_id, m.seq, s.harness, m.role, COALESCE(NULLIF(m.timestamp, ''), s.updated_at) AS timestamp, s.cwd, s.title, COALESCE(NULLIF(m.model, ''), s.model) AS model, s.is_subagent, m.content FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?"
+        params.push(sql.text(fts_query))
+    } else {
+        query_sql = "SELECT m.id AS message_id, m.session_id, m.seq, s.harness, m.role, COALESCE(NULLIF(m.timestamp, ''), s.updated_at) AS timestamp, s.cwd, s.title, COALESCE(NULLIF(m.model, ''), s.model) AS model, s.is_subagent, m.content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE 1 = 1"
+    }
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0 AND m.is_sidechain = 0")
+    }
+    if filter.harness is .Some(h) {
+        query_sql.push(" AND s.harness = ?")
+        params.push(sql.text(h.as_str()))
+    }
+    if filter.project is .Some(proj) {
+        if !proj.is_empty() {
+            query_sql.push(" AND instr(lower(s.cwd), lower(?)) > 0")
+            params.push(sql.text(proj))
+        }
+    }
+    if filter.model is .Some(mod_sub) {
+        if !mod_sub.is_empty() {
+            query_sql.push(" AND instr(lower(COALESCE(NULLIF(m.model, ''), s.model)), lower(?)) > 0")
+            params.push(sql.text(mod_sub))
+        }
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND COALESCE(NULLIF(m.timestamp, ''), s.updated_at) >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND COALESCE(NULLIF(m.timestamp, ''), s.updated_at) != '' AND COALESCE(NULLIF(m.timestamp, ''), s.updated_at) < ?")
+        params.push(sql.text(until_ex))
+    }
+    let lim: u64 = filter.limit
+    query_sql.push(" ORDER BY COALESCE(NULLIF(m.timestamp, ''), s.updated_at) DESC, m.id DESC LIMIT ?")
+    params.push(sql.int(lim.to_i64()))
+
+    let rows = sql.query_as<SearchRow>(query_sql, params.view_of())?
+    let hits: Vec<SearchHit> = []
+    for r in move rows {
+        hits.push(SearchHit {
+            message_id: r.message_id,
+            session_id: r.session_id,
+            seq: r.seq,
+            harness: r.harness,
+            role: r.role,
+            timestamp: r.timestamp,
+            cwd: r.cwd,
+            title: r.title,
+            model: r.model,
+            is_subagent: r.is_subagent != 0,
+            content: r.content,
+        })
+    }
+    let count = hits.len()
+    SearchResult {
+        query: raw_query,
+        count,
+        elapsed_ms: timer.elapsed_ms(),
+        hits,
+    }
+}
+
+/// Options for `show`.
+@derive(Eq, Show)
+pub struct ShowOptions {
+    pub session_id: str,
+    pub max_chars: Option<u64> = .None,
+    pub include_subagents: bool = false,
+}
+
+@derive(sql.Row)
+priv struct SessionDetailRow {
+    id: str,
+    harness: str,
+    source_path: str,
+    cwd: str,
+    git_branch: str,
+    title: str,
+    model: str,
+    is_subagent: i64,
+    parent_session_id: str,
+    started_at: str,
+    updated_at: str,
+    message_count: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+}
+
+/// Metadata header for one session returned by `show`.
+@derive(std.Json, Eq, Show)
+pub struct SessionDetail {
+    pub id: str,
+    pub harness: str,
+    pub source_path: str,
+    pub cwd: str,
+    pub git_branch: str,
+    pub title: str,
+    pub model: str,
+    pub is_subagent: bool,
+    pub parent_session_id: str,
+    pub started_at: str,
+    pub updated_at: str,
+    pub message_count: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+}
+
+@derive(sql.Row)
+priv struct ShowTurnRow {
+    seq: i64,
+    role: str,
+    timestamp: str,
+    model: str,
+    is_sidechain: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+    content: str,
+}
+
+/// One message turn returned by `show`.
+@derive(std.Json, Eq, Show)
+pub struct ShowTurn {
+    pub seq: i64,
+    pub role: str,
+    pub timestamp: str,
+    pub model: str,
+    pub is_sidechain: bool,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub content: str,
+    pub truncated: bool,
+}
+
+/// Summary row for child subagents attached to a session.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct SubagentSummary {
+    pub id: str,
+    pub harness: str,
+    pub title: str,
+    pub model: str,
+    pub message_count: i64,
+    pub started_at: str,
+    pub updated_at: str,
+}
+
+/// Output payload for `aglog show`.
+@derive(std.Json, Eq, Show)
+pub struct ShowResult {
+    pub session: SessionDetail,
+    pub turns: Vec<ShowTurn>,
+    pub subagents: Vec<SubagentSummary>,
+}
+
+priv fn row_to_detail(move r: SessionDetailRow) -> SessionDetail {
+    SessionDetail {
+        id: r.id,
+        harness: r.harness,
+        source_path: r.source_path,
+        cwd: r.cwd,
+        git_branch: r.git_branch,
+        title: r.title,
+        model: r.model,
+        is_subagent: r.is_subagent != 0,
+        parent_session_id: r.parent_session_id,
+        started_at: r.started_at,
+        updated_at: r.updated_at,
+        message_count: r.message_count,
+        input_tokens: r.input_tokens,
+        cache_read_tokens: r.cache_read_tokens,
+        cache_write_tokens: r.cache_write_tokens,
+        output_tokens: r.output_tokens,
+    }
+}
+
+priv fn resolve_session(session_id: str) -> SessionDetail needs { sql.Db } fails { sql.Error, ShowError } {
+    let exact = sql.query_opt<SessionDetailRow>(
+        "SELECT id, harness, source_path, cwd, git_branch, title, model, is_subagent, parent_session_id, started_at, updated_at, message_count, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM sessions WHERE id = ?1",
+        [sql.text(session_id)],
+    )?
+    if exact is .Some(r) {
+        return row_to_detail(move r)
+    }
+    let char_len = std.text.char_count(session_id)
+    if char_len < 4 {
+        fail ShowError.NotFound { session_id: session_id.clone() }
+    }
+    let matches = sql.query_as<SessionDetailRow>(
+        "SELECT id, harness, source_path, cwd, git_branch, title, model, is_subagent, parent_session_id, started_at, updated_at, message_count, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens FROM sessions WHERE substr(id, 1, ?1) = ?2 ORDER BY id ASC LIMIT 2",
+        [sql.int(char_len.to_i64()), sql.text(session_id)],
+    )?
+    if matches.is_empty() {
+        fail ShowError.NotFound { session_id: session_id.clone() }
+    }
+    if matches.len() > 1 {
+        fail ShowError.Ambiguous { prefix: session_id.clone() }
+    }
+    row_to_detail(matches[0].clone())
+}
+
+/// Inspect one session's metadata, turns, and optional child subagents.
+pub fn show(opts: ShowOptions) -> ShowResult needs { sql.Db } fails { sql.Error, ShowError } {
+    let session = resolve_session(opts.session_id)?
+    let turn_rows = if opts.include_subagents || session.is_subagent {
+        sql.query_as<ShowTurnRow>(
+            "SELECT seq, role, timestamp, model, is_sidechain, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, content FROM messages WHERE session_id = ?1 ORDER BY seq ASC",
+            [sql.text(session.id)],
+        )?
+    } else {
+        sql.query_as<ShowTurnRow>(
+            "SELECT seq, role, timestamp, model, is_sidechain, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, content FROM messages WHERE session_id = ?1 AND is_sidechain = 0 ORDER BY seq ASC",
+            [sql.text(session.id)],
+        )?
+    }
+    let turns: Vec<ShowTurn> = []
+    for r in move turn_rows {
+        let (content, truncated) = match opts.max_chars {
+            .Some(limit) if limit >= 1 && std.text.char_count(r.content) > limit => {
+                (aglog.normalize.truncate_chars(r.content, limit), true)
+            }
+            _ => (r.content, false),
+        }
+        turns.push(ShowTurn {
+            seq: r.seq,
+            role: r.role,
+            timestamp: r.timestamp,
+            model: r.model,
+            is_sidechain: r.is_sidechain != 0,
+            input_tokens: r.input_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            output_tokens: r.output_tokens,
+            content,
+            truncated,
+        })
+    }
+    let subagents: Vec<SubagentSummary> = if opts.include_subagents {
+        sql.query_as<SubagentSummary>(
+            "SELECT id, harness, title, model, message_count, started_at, updated_at FROM sessions WHERE parent_session_id = ?1 ORDER BY started_at ASC, id ASC",
+            [sql.text(session.id)],
+        )?
+    } else {
+        []
+    }
+    ShowResult {
+        session,
+        turns,
+        subagents,
+    }
+}
+
+/// Filter parameters for `stats`.
+@derive(Eq, Show)
+pub struct StatsFilter {
+    pub group_by: StatsGroupBy = .Harness,
+    pub dates: DateRange = DateRange {},
+    pub include_subagents: bool = false,
+}
+
+@derive(sql.Row)
+priv struct StatsBucketRow {
+    key: str,
+    sessions: i64,
+    messages: i64,
+    input_tokens: i64,
+    cache_read_tokens: i64,
+    cache_write_tokens: i64,
+    output_tokens: i64,
+}
+
+/// One aggregated row returned by `stats`.
+@derive(std.Json, Eq, Show)
+pub struct StatsBucket {
+    pub key: str,
+    pub sessions: i64,
+    pub messages: i64,
+    pub input_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub output_tokens: i64,
+    pub total_tokens: i64,
+}
+
+/// Grand totals across all returned `StatsBucket` entries.
+@derive(Copy, std.Json, Eq, Show)
+pub struct StatsTotals {
+    pub sessions: i64 = 0,
+    pub messages: i64 = 0,
+    pub input_tokens: i64 = 0,
+    pub cache_read_tokens: i64 = 0,
+    pub cache_write_tokens: i64 = 0,
+    pub output_tokens: i64 = 0,
+    pub total_tokens: i64 = 0,
+}
+
+/// Output payload for `aglog stats`.
+@derive(std.Json, Eq, Show)
+pub struct StatsResult {
+    pub group_by: str,
+    pub include_subagents: bool,
+    pub since: str,
+    pub until: str,
+    pub totals: StatsTotals,
+    pub buckets: Vec<StatsBucket>,
+}
+
+priv fn sum_tokens(inp: i64, cr: i64, cw: i64, outp: i64) -> i64 {
+    inp.saturating_add(cr).saturating_add(cw).saturating_add(outp)
+}
+
+/// Aggregate session, message, and token counts grouped by `filter.group_by`.
+pub fn stats(filter: StatsFilter) -> StatsResult needs { sql.Db } fails { sql.Error } {
+    let key_expr = match filter.group_by {
+        .Day => "CASE WHEN COALESCE(NULLIF(s.started_at, ''), s.updated_at) != '' THEN substr(COALESCE(NULLIF(s.started_at, ''), s.updated_at), 1, 10) ELSE 'unknown' END",
+        .Harness => "s.harness",
+        .Model => "COALESCE(NULLIF(s.model, ''), 'unknown')",
+        .Project => "COALESCE(NULLIF(s.cwd, ''), 'unknown')",
+    }
+    let query_sql = "SELECT $key_expr AS key, COUNT(*) AS sessions, COALESCE(SUM(s.message_count), 0) AS messages, COALESCE(SUM(s.input_tokens), 0) AS input_tokens, COALESCE(SUM(s.cache_read_tokens), 0) AS cache_read_tokens, COALESCE(SUM(s.cache_write_tokens), 0) AS cache_write_tokens, COALESCE(SUM(s.output_tokens), 0) AS output_tokens FROM sessions s WHERE 1 = 1"
+    let params: Vec<sql.Val> = []
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0")
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND COALESCE(NULLIF(s.started_at, ''), s.updated_at) >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND COALESCE(NULLIF(s.started_at, ''), s.updated_at) != '' AND COALESCE(NULLIF(s.started_at, ''), s.updated_at) < ?")
+        params.push(sql.text(until_ex))
+    }
+    query_sql.push(" GROUP BY $key_expr")
+    match filter.group_by {
+        .Day => query_sql.push(" ORDER BY key DESC"),
+        _ => query_sql.push(" ORDER BY sessions DESC, key ASC"),
+    }
+
+    let rows = sql.query_as<StatsBucketRow>(query_sql, params.view_of())?
+    let buckets: Vec<StatsBucket> = []
+    let totals = StatsTotals {}
+    for r in move rows {
+        let total = sum_tokens(r.input_tokens, r.cache_read_tokens, r.cache_write_tokens, r.output_tokens)
+        totals.sessions = totals.sessions.saturating_add(r.sessions)
+        totals.messages = totals.messages.saturating_add(r.messages)
+        totals.input_tokens = totals.input_tokens.saturating_add(r.input_tokens)
+        totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(r.cache_read_tokens)
+        totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(r.cache_write_tokens)
+        totals.output_tokens = totals.output_tokens.saturating_add(r.output_tokens)
+        totals.total_tokens = totals.total_tokens.saturating_add(total)
+        buckets.push(StatsBucket {
+            key: r.key,
+            sessions: r.sessions,
+            messages: r.messages,
+            input_tokens: r.input_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            cache_write_tokens: r.cache_write_tokens,
+            output_tokens: r.output_tokens,
+            total_tokens: total,
+        })
+    }
+    StatsResult {
+        group_by: filter.group_by.as_str(),
+        include_subagents: filter.include_subagents,
+        since: match filter.dates.since { .Some(s) => s.clone(), .None => "" },
+        until: match filter.dates.until_raw { .Some(s) => s.clone(), .None => "" },
+        totals,
+        buckets,
+    }
+}
+
+/// Format search hits for terminal output.
+pub fn format_search(res: SearchResult) -> str {
+    if res.hits.is_empty() {
+        return "No matches found.\n"
+    }
+    let out = ""
+    for hit in res.hits {
+        let snippet = aglog.normalize.single_line_snippet(hit.content, 160)
+        let ts = if hit.timestamp.is_empty() { "-" } else { hit.timestamp }
+        let model = if hit.model.is_empty() { "-" } else { hit.model }
+        let sub_tag = if hit.is_subagent { " [subagent]" } else { "" }
+        out.push("${hit.harness} | $ts | ${hit.session_id} #${hit.seq} | ${hit.role} | $model$sub_tag\n")
+        if !hit.title.is_empty() {
+            out.push("  title: ${hit.title}\n")
+        }
+        if !hit.cwd.is_empty() {
+            out.push("  cwd: ${hit.cwd}\n")
+        }
+        out.push("  $snippet\n")
+    }
+    out.push("${res.count} hits (${res.elapsed_ms} ms)\n")
+    out
+}
+
+/// Format a session detail view and its turns for terminal output.
+pub fn format_show(res: ShowResult) -> str {
+    let s = res.session
+    let out = "session: ${s.id}\nharness: ${s.harness}\n"
+    if !s.title.is_empty() {
+        out.push("title: ${s.title}\n")
+    }
+    if !s.cwd.is_empty() {
+        out.push("cwd: ${s.cwd}\n")
+    }
+    if !s.git_branch.is_empty() {
+        out.push("branch: ${s.git_branch}\n")
+    }
+    if !s.model.is_empty() {
+        out.push("model: ${s.model}\n")
+    }
+    if s.is_subagent {
+        out.push("subagent: true")
+        if !s.parent_session_id.is_empty() {
+            out.push(" (parent: ${s.parent_session_id})")
+        }
+        out.push("\n")
+    }
+    out.push("messages: ${s.message_count}  tokens: in=${s.input_tokens} cache_read=${s.cache_read_tokens} cache_write=${s.cache_write_tokens} out=${s.output_tokens}\n")
+    for turn in res.turns {
+        let ts = if turn.timestamp.is_empty() { "-" } else { turn.timestamp }
+        let mod_part = if turn.model.is_empty() { "" } else { " (${turn.model})" }
+        let side_part = if turn.is_sidechain { " [sidechain]" } else { "" }
+        out.push("\n[${turn.seq}] ${turn.role} $ts$mod_part$side_part\n${turn.content}\n")
+    }
+    if !res.subagents.is_empty() {
+        out.push("\nsubagents (${res.subagents.len()}):\n")
+        for sub in res.subagents {
+            let label = if sub.title.is_empty() { sub.model } else { sub.title }
+            out.push("  ${sub.id} | ${sub.harness} | ${sub.message_count} msgs | $label\n")
+        }
+    }
+    out
+}
+
+/// Format aggregated statistics as an aligned plain-text table.
+pub fn format_stats(res: StatsResult) -> str {
+    let rows: Vec<Vec<str>> = [
+        [res.group_by.clone(), "sessions", "messages", "input", "cache_read", "cache_write", "output", "total"],
+    ]
+    for b in res.buckets {
+        rows.push([
+            b.key.clone(),
+            "${b.sessions}",
+            "${b.messages}",
+            "${b.input_tokens}",
+            "${b.cache_read_tokens}",
+            "${b.cache_write_tokens}",
+            "${b.output_tokens}",
+            "${b.total_tokens}",
+        ])
+    }
+    let t = res.totals
+    rows.push([
+        "TOTAL",
+        "${t.sessions}",
+        "${t.messages}",
+        "${t.input_tokens}",
+        "${t.cache_read_tokens}",
+        "${t.cache_write_tokens}",
+        "${t.output_tokens}",
+        "${t.total_tokens}",
+    ])
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows {
+        std.text.push_row(mut out, row, widths)
+        out.push("\n")
+    }
+    out
+}

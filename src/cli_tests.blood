@@ -1,4 +1,4 @@
-/// CLI parsing and end-to-end `aglog index` tests using `MemFs` and `Stdio.Capture`.
+/// CLI parsing and end-to-end `index`, `search`, `show`, and `stats` tests using `MemFs` and `Stdio.Capture`.
 namespace aglog
 
 test "cli parses index flags and overrides" {
@@ -7,7 +7,7 @@ test "cli parses index flags and overrides" {
         "0.1.0",
         ["index", "--full", "--json", "--db-path", "/tmp/idx.db", "--claude-dir", "/c"],
     )?
-    let .Index(args) = parsed
+    let .Index(args) = parsed else { assert false; return }
     assert args.full
     assert args.json
     assert args.db_path == .Some("/tmp/idx.db")
@@ -130,6 +130,149 @@ test "run_cli index runs initial, skip, and append syncs end to end" {
             assert report.reindexed_files == 0
             assert report.skipped_files == 3
             assert report.indexed_messages == 1
+        }
+    }
+}
+
+test "cli parses search, show, and stats flags and rejects invalid option values" {
+    let p_search = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["search", "増分", "--harness", "claude", "--project", "aglog", "--model", "opus", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--limit", "5", "--no-sync", "--json"],
+    )?
+    let .Search(sa) = p_search else { assert false; return }
+    assert sa.query == .Some("増分")
+    assert sa.harness == .Some("claude")
+    assert sa.project == .Some("aglog")
+    assert sa.model == .Some("opus")
+    assert sa.since == .Some("2026-12-01")
+    assert sa.until == .Some("2026-12-31")
+    assert sa.include_subagents
+    assert sa.limit == .Some(5)
+    assert sa.no_sync
+    assert sa.json
+
+    let p_show = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["show", "sess-1", "--max-chars", "120", "--include-subagents", "--no-sync", "--json"],
+    )?
+    let .Show(sh) = p_show else { assert false; return }
+    assert sh.session_id == "sess-1"
+    assert sh.max_chars == .Some(120)
+    assert sh.include_subagents
+    assert sh.no_sync
+    assert sh.json
+
+    let p_stats = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["stats", "--by", "day", "--since", "2026-12-01", "--no-sync", "--json"],
+    )?
+    let .Stats(st) = p_stats else { assert false; return }
+    assert st.by == .Some("day")
+    assert st.since == .Some("2026-12-01")
+    assert st.no_sync
+    assert st.json
+
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        assert run_cli(["search", "--harness", "unknown"]) == 2
+        assert run_cli(["search", "--since", "bad-date"]) == 2
+        assert run_cli(["search", "--limit", "0"]) == 2
+        assert run_cli(["show", "sess-1", "--max-chars", "0"]) == 2
+        assert run_cli(["stats", "--by", "invalid"]) == 2
+    }
+}
+
+test "run_cli search auto-syncs, honors --no-sync, and show/stats return expected JSON" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        std.sys.Fs.make_dir_all("/fx/claude/proj/s1/subagents")?
+        let claude_file = "/fx/claude/proj/s1.jsonl"
+        let sub_file = "/fx/claude/proj/s1/subagents/agent-a1.jsonl"
+        std.sys.write_text(
+            claude_file,
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"/repo/aglog\",\"timestamp\":\"2026-12-30T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"増分インデックスの確認\"}]}}\n",
+        )?
+        std.sys.write_text(
+            sub_file,
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"agentId\":\"a1\",\"cwd\":\"/repo/aglog\",\"isSidechain\":true,\"timestamp\":\"2026-12-30T00:00:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"子タスクの増分確認\"}]}}\n",
+        )?
+
+        let common: Vec<str> = [
+            "--db-path", "/cache/aglog/m2.db",
+            "--claude-dir", "/fx/claude",
+            "--codex-dir", "/fx/none",
+            "--codex-index", "/fx/none.jsonl",
+            "--agy-dir", "/fx/none",
+            "--agy-t3-dir", "/fx/none",
+        ]
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["search", "増分", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sr = std.json.decode<aglog.query.SearchResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sr.count == 1
+            assert sr.hits[0].session_id == "s1"
+        }
+
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let fd = std.sys.Fs.open(claude_file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(
+            fd,
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"追記語句テスト\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n",
+        )?
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["search", "追記語句", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sr = std.json.decode<aglog.query.SearchResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sr.count == 0
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["search", "追記語句", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sr = std.json.decode<aglog.query.SearchResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sr.count == 1
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["show", "s1", "--max-chars", "4", "--include-subagents", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sh = std.json.decode<aglog.query.ShowResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sh.session.id == "s1"
+            assert sh.turns.len() == 2
+            assert sh.turns[0].truncated
+            assert sh.turns[0].content == "増分イン..."
+            assert sh.subagents.len() == 1
+            assert sh.subagents[0].id == "s1:agent:a1"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["stats", "--by", "harness", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let st = std.json.decode<aglog.query.StatsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert st.totals.sessions == 1
+            assert st.totals.messages == 2
+            assert st.totals.input_tokens == 10
+            assert st.totals.output_tokens == 20
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["stats", "--by", "day", "--include-subagents", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let st = std.json.decode<aglog.query.StatsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert st.totals.sessions == 2
+            assert st.buckets.len() == 1
+            assert st.buckets[0].key == "2026-12-30"
         }
     }
 }

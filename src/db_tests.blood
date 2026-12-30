@@ -1,17 +1,6 @@
 /// Offline tests for `aglog.db` (FTS5 + CJK bigrams) and `aglog.discover`.
 namespace aglog.db
 
-/// Search hit returned by `search_messages`.
-@derive(sql.Row, Eq, Show)
-pub struct SearchHit {
-    pub message_id: i64,
-    pub session_id: str,
-    pub harness: str,
-    pub role: str,
-    pub content: str,
-    pub is_subagent: i64,
-}
-
 /// Deterministic session snapshot used by verification tests.
 @derive(sql.Row, Eq, Show)
 pub struct SessionSnapshot {
@@ -39,29 +28,6 @@ pub struct MessageSnapshot {
     pub content: str,
     pub model: str,
     pub is_sidechain: i64,
-}
-
-/// Full-text search across indexed messages using `unicode61` and CJK bigrams.
-pub fn search_messages(
-    query: str,
-    include_subagents: bool,
-    limit: u64,
-) -> Vec<SearchHit> needs { sql.Db } fails { sql.Error } {
-    let .Some(fts_query) = aglog.normalize.build_fts_query(query) else {
-        return []
-    }
-    let lim = if limit == 0 { 20i64 } else { limit.to_i64() }
-    if include_subagents {
-        sql.query_as<SearchHit>(
-            "SELECT m.id AS message_id, m.session_id, s.harness, m.role, m.content, s.is_subagent FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?1 ORDER BY m.id DESC LIMIT ?2",
-            [sql.text(fts_query), sql.int(lim)],
-        )?
-    } else {
-        sql.query_as<SearchHit>(
-            "SELECT m.id AS message_id, m.session_id, s.harness, m.role, m.content, s.is_subagent FROM messages m JOIN messages_fts f ON m.id = f.rowid JOIN sessions s ON s.id = m.session_id WHERE messages_fts MATCH ?1 AND s.is_subagent = 0 ORDER BY m.id DESC LIMIT ?2",
-            [sql.text(fts_query), sql.int(lim)],
-        )?
-    }
 }
 
 /// Return all sessions ordered deterministically by ID.
@@ -102,20 +68,20 @@ test "init_schema is idempotent and FTS5 searches Japanese, English, mixed queri
             aglog.domain.ParsedMessage { role: .User, content: "subagentの増分テスト秘密鍵", is_sidechain: true },
         ])?
 
-        assert search_messages("鍵", false, 10)?.len() == 1
-        assert search_messages("鍵", true, 10)?.len() == 2
-        assert search_messages("増分", false, 10)?.len() == 1
-        assert search_messages("パーサー", false, 10)?.len() == 1
-        assert search_messages("bsqlite 増分", false, 10)?.len() == 1
-        assert search_messages("increm", false, 10)?.len() == 1
-        assert search_messages("存在しない語句", true, 10)?.is_empty()
+        assert aglog.query.search(.{ query: .Some("鍵"), include_subagents: false, limit: 10 })?.count == 1
+        assert aglog.query.search(.{ query: .Some("鍵"), include_subagents: true, limit: 10 })?.count == 2
+        assert aglog.query.search(.{ query: .Some("増分"), include_subagents: false, limit: 10 })?.count == 1
+        assert aglog.query.search(.{ query: .Some("パーサー"), include_subagents: false, limit: 10 })?.count == 1
+        assert aglog.query.search(.{ query: .Some("bsqlite 増分"), include_subagents: false, limit: 10 })?.count == 1
+        assert aglog.query.search(.{ query: .Some("increm"), include_subagents: false, limit: 10 })?.count == 1
+        assert aglog.query.search(.{ query: .Some("存在しない語句"), include_subagents: true, limit: 10 })?.hits.is_empty()
 
         delete_file_and_session("/p/s2.jsonl", "s2")?
-        assert search_messages("秘密鍵", true, 10)?.is_empty()
-        assert search_messages("鍵", true, 10)?.len() == 1
+        assert aglog.query.search(.{ query: .Some("秘密鍵"), include_subagents: true, limit: 10 })?.hits.is_empty()
+        assert aglog.query.search(.{ query: .Some("鍵"), include_subagents: true, limit: 10 })?.count == 1
 
         clear_all()?
-        assert search_messages("増分", true, 10)?.is_empty()
+        assert aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 10 })?.hits.is_empty()
         assert dump_sessions()?.is_empty()
         assert dump_messages()?.is_empty()
     }

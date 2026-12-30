@@ -1,90 +1,6 @@
 /// Unit tests for wrapper stripping, CJK bigram FTS5 queries, and `LogReader`.
 namespace aglog.normalize
 
-priv fn flush_query_cjk_run(mut out: std.bytes.Bytes, run: [u32]) {
-    let n = run.len
-    if n == 0 {
-        return
-    }
-    if n == 1 {
-        if !out.is_empty() {
-            out.push_byte(32u8)
-        }
-        out.push_byte(34u8)
-        let _ = out.push_scalar(run[0])
-        out.push_byte(34u8)
-        out.push_byte(42u8)
-        return
-    }
-    for i in 0..(n - 1) {
-        if !out.is_empty() {
-            out.push_byte(32u8)
-        }
-        out.push_byte(34u8)
-        let _ = out.push_scalar(run[i])
-        let _ = out.push_scalar(run[i + 1])
-        out.push_byte(34u8)
-    }
-}
-
-priv fn flush_query_word_run(mut out: std.bytes.Bytes, run: [u32]) {
-    if run.is_empty() {
-        return
-    }
-    if !out.is_empty() {
-        out.push_byte(32u8)
-    }
-    out.push_byte(34u8)
-    for cp in run {
-        let _ = out.push_scalar(cp)
-    }
-    out.push_byte(34u8)
-    out.push_byte(42u8)
-}
-
-/// Convert user search input into a `bsqlite`-safe FTS5 MATCH expression (implicit AND only).
-pub fn build_fts_query(raw: str) -> Option<str> {
-    let out = std.bytes.Bytes.new()
-    let cjk_run: Vec<u32> = []
-    let word_run: Vec<u32> = []
-    for ch in raw.chars() {
-        let cp: u32 = ch
-        if is_cjk_codepoint(cp) {
-            if !word_run.is_empty() {
-                flush_query_word_run(mut out, word_run.view_of())
-                word_run.clear()
-            }
-            cjk_run.push(cp)
-        } else if std.text.is_alphanumeric(ch) || cp == 95u32 {
-            if !cjk_run.is_empty() {
-                flush_query_cjk_run(mut out, cjk_run.view_of())
-                cjk_run.clear()
-            }
-            word_run.push(cp)
-        } else {
-            if !cjk_run.is_empty() {
-                flush_query_cjk_run(mut out, cjk_run.view_of())
-                cjk_run.clear()
-            }
-            if !word_run.is_empty() {
-                flush_query_word_run(mut out, word_run.view_of())
-                word_run.clear()
-            }
-        }
-    }
-    if !cjk_run.is_empty() {
-        flush_query_cjk_run(mut out, cjk_run.view_of())
-    }
-    if !word_run.is_empty() {
-        flush_query_word_run(mut out, word_run.view_of())
-    }
-    if out.is_empty() {
-        .None
-    } else {
-        .Some(std.bytes.Bytes.into_str_lossy(move out))
-    }
-}
-
 test "strip_wrappers extracts USER_REQUEST and strips harness metadata blocks" {
     let raw = "<t3_code_instructions>ignored</t3_code_instructions>\n<USER_REQUEST>\n  hello 世界  \n</USER_REQUEST>\n<ADDITIONAL_METADATA>time=now</ADDITIONAL_METADATA>"
     assert strip_wrappers(raw) == "hello 世界"
@@ -107,6 +23,16 @@ test "cjk_bigrams and build_fts_query handle Japanese, English, and mixed querie
     assert build_fts_query("bsqlite 増分") == .Some("\"bsqlite\"* \"増分\"")
     assert build_fts_query("increm-test/foo.bar") == .Some("\"increm\"* \"test\"* \"foo\"* \"bar\"*")
     assert build_fts_query("   ...  ") is .None
+}
+
+test "truncate_chars and single_line_snippet handle UTF-8 and whitespace safely" {
+    assert truncate_chars("hello", 10) == "hello"
+    assert truncate_chars("hello", 5) == "hello"
+    assert truncate_chars("hello world", 5) == "hello..."
+    assert truncate_chars("日本語テスト", 3) == "日本語..."
+    assert truncate_chars("日本語テスト", 6) == "日本語テスト"
+    assert single_line_snippet("  one\n\ttwo   three\r\nfour  ", 12) == "one two thre..."
+    assert single_line_snippet("  増分\n検索\tテスト  ", 20) == "増分 検索 テスト"
 }
 
 test "LogReader reads lines, strips CRLF, resumes by offset, and flags unterminated EOF" {

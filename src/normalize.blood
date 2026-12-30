@@ -181,3 +181,125 @@ pub fn cjk_bigrams(text: str) -> str {
     }
     std.bytes.Bytes.into_str_lossy(move out)
 }
+
+priv fn flush_query_cjk_run(mut out: std.bytes.Bytes, run: [u32]) {
+    let n = run.len
+    if n == 0 {
+        return
+    }
+    if n == 1 {
+        if !out.is_empty() {
+            out.push_byte(32u8)
+        }
+        out.push_byte(34u8)
+        let _ = out.push_scalar(run[0])
+        out.push_byte(34u8)
+        out.push_byte(42u8)
+        return
+    }
+    for i in 0..(n - 1) {
+        if !out.is_empty() {
+            out.push_byte(32u8)
+        }
+        out.push_byte(34u8)
+        let _ = out.push_scalar(run[i])
+        let _ = out.push_scalar(run[i + 1])
+        out.push_byte(34u8)
+    }
+}
+
+priv fn flush_query_word_run(mut out: std.bytes.Bytes, run: [u32]) {
+    if run.is_empty() {
+        return
+    }
+    if !out.is_empty() {
+        out.push_byte(32u8)
+    }
+    out.push_byte(34u8)
+    for cp in run {
+        let _ = out.push_scalar(cp)
+    }
+    out.push_byte(34u8)
+    out.push_byte(42u8)
+}
+
+/// Convert user search input into a `bsqlite`-safe FTS5 MATCH expression (implicit AND only).
+pub fn build_fts_query(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let cjk_run: Vec<u32> = []
+    let word_run: Vec<u32> = []
+    for ch in raw.chars() {
+        let cp: u32 = ch
+        if is_cjk_codepoint(cp) {
+            if !word_run.is_empty() {
+                flush_query_word_run(mut out, word_run.view_of())
+                word_run.clear()
+            }
+            cjk_run.push(cp)
+        } else if std.text.is_alphanumeric(ch) || cp == 95u32 {
+            if !cjk_run.is_empty() {
+                flush_query_cjk_run(mut out, cjk_run.view_of())
+                cjk_run.clear()
+            }
+            word_run.push(cp)
+        } else {
+            if !cjk_run.is_empty() {
+                flush_query_cjk_run(mut out, cjk_run.view_of())
+                cjk_run.clear()
+            }
+            if !word_run.is_empty() {
+                flush_query_word_run(mut out, word_run.view_of())
+                word_run.clear()
+            }
+        }
+    }
+    if !cjk_run.is_empty() {
+        flush_query_cjk_run(mut out, cjk_run.view_of())
+    }
+    if !word_run.is_empty() {
+        flush_query_word_run(mut out, word_run.view_of())
+    }
+    if out.is_empty() {
+        .None
+    } else {
+        .Some(std.bytes.Bytes.into_str_lossy(move out))
+    }
+}
+
+/// Truncate `s` to at most `max_chars` Unicode scalars, appending `"..."` if shortened.
+pub fn truncate_chars(s: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for ch in s.chars() {
+        if count >= max_chars {
+            out.push_str("...")
+            return std.bytes.Bytes.into_str_lossy(move out)
+        }
+        let cp: u32 = ch
+        let _ = out.push_scalar(cp)
+        count += 1
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Collapse whitespace/newlines into single ASCII spaces and truncate to `max_chars`.
+pub fn single_line_snippet(s: str, max_chars: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let pending_space = false
+    for ch in s.chars() {
+        let cp: u32 = ch
+        if cp == 32u32 || cp == 10u32 || cp == 13u32 || cp == 9u32 {
+            if !out.is_empty() {
+                pending_space = true
+            }
+        } else {
+            if pending_space {
+                out.push_byte(32u8)
+                pending_space = false
+            }
+            let _ = out.push_scalar(cp)
+        }
+    }
+    let collapsed = std.bytes.Bytes.into_str_lossy(move out)
+    truncate_chars(collapsed, max_chars)
+}

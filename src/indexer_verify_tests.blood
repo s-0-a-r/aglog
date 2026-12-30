@@ -27,20 +27,20 @@ priv fn snapshot_matches_full_oracle(
     cfg: aglog.discover.SourceConfig,
     inc_sessions: [aglog.db.SessionSnapshot],
     inc_messages: [aglog.db.MessageSnapshot],
-    inc_jp: [aglog.db.SearchHit],
-    inc_en: [aglog.db.SearchHit],
+    inc_jp: u64,
+    inc_en: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let res: Option<bool> = try {
         provide { sql.sqlite.Memory } {
             let _ = sync(cfg, .{ full: true })?
             let full_sessions = aglog.db.dump_sessions()?
             let full_messages = aglog.db.dump_messages()?
-            let full_jp = aglog.db.search_messages("増分", true, 50)?
-            let full_en = aglog.db.search_messages("alpha", true, 50)?
+            let full_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
+            let full_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
             inc_sessions == full_sessions.view_of()
                 && inc_messages == full_messages.view_of()
-                && inc_jp.len == full_jp.len()
-                && inc_en.len == full_en.len()
+                && inc_jp == full_jp
+                && inc_en == full_en
         }
     }
     res ?? false
@@ -179,14 +179,14 @@ test "verify incremental sync matches full reindex across append, partial line, 
                     if ok {
                         let inc_s = aglog.db.dump_sessions()?
                         let inc_m = aglog.db.dump_messages()?
-                        let inc_jp = aglog.db.search_messages("増分", true, 50)?
-                        let inc_en = aglog.db.search_messages("alpha", true, 50)?
+                        let inc_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
+                        let inc_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
                         ok = snapshot_matches_full_oracle(
                             cfg,
                             inc_s.view_of(),
                             inc_m.view_of(),
-                            inc_jp.view_of(),
-                            inc_en.view_of(),
+                            inc_jp,
+                            inc_en,
                         )
                     }
                 }
