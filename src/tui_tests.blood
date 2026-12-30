@@ -1,0 +1,267 @@
+/// Offline deterministic tests for `aglog.tui` using `sql.sqlite.Memory` and `tui.TestApp`.
+namespace aglog.tui
+
+priv fn seed_tui_data() needs { sql.Db } fails { sql.Error } {
+    aglog.db.init_schema()?
+
+    aglog.db.apply_session_update("sess-claude-1", .Claude, "/fx/c1.jsonl", aglog.domain.SessionPatch {
+        cwd: .Some("/work/aglog"),
+        git_branch: .Some("main"),
+        title: .Some("Indexer Design"),
+        model: .Some("claude-opus"),
+        started_at: .Some("2026-12-30T10:00:00Z"),
+        updated_at: .Some("2026-12-30T10:05:00Z"),
+        token_delta: aglog.domain.TokenUsage { input_tokens: 100, cache_read_tokens: 40, cache_write_tokens: 10, output_tokens: 50 },
+    }, 2)?
+    aglog.db.insert_messages("sess-claude-1", 0, [
+        aglog.domain.ParsedMessage { role: .User, content: "増分インデックスの設計を確認", timestamp: "2026-12-30T10:00:00Z" },
+        aglog.domain.ParsedMessage { role: .Assistant, content: "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10", timestamp: "2026-12-30T10:02:00Z", model: "claude-opus" },
+    ])?
+
+    aglog.db.apply_session_update("sess-codex-1", .Codex, "/fx/x1.jsonl", aglog.domain.SessionPatch {
+        cwd: .Some("/work/other"),
+        title: .Some("Release Notes"),
+        model: .Some("gpt-6.2-sol"),
+        started_at: .Some("2026-12-20T08:00:00Z"),
+        updated_at: .Some("2026-12-20T08:15:00Z"),
+        token_delta: aglog.domain.TokenUsage { input_tokens: 200, cache_read_tokens: 80, output_tokens: 30 },
+    }, 1)?
+    aglog.db.insert_messages("sess-codex-1", 0, [
+        aglog.domain.ParsedMessage { role: .User, content: "prepare changelog draft", timestamp: "2026-12-20T08:00:00Z", model: "gpt-6.2-sol" },
+    ])?
+
+    aglog.db.apply_session_update("sess-sub-1", .Claude, "/fx/sub1.jsonl", aglog.domain.SessionPatch {
+        cwd: .Some("/work/aglog"),
+        title: .Some("Subagent Worker"),
+        model: .Some("claude-haiku"),
+        is_subagent: .Some(true),
+        parent_session_id: .Some("sess-claude-1"),
+        started_at: .Some("2026-12-30T10:01:00Z"),
+        updated_at: .Some("2026-12-30T10:03:00Z"),
+        token_delta: aglog.domain.TokenUsage { input_tokens: 25, output_tokens: 15 },
+    }, 1)?
+    aglog.db.insert_messages("sess-sub-1", 0, [
+        aglog.domain.ParsedMessage { role: .User, content: "subagent internal task", timestamp: "2026-12-30T10:01:00Z", is_sidechain: true },
+    ])?
+}
+
+priv fn step_event(mut app: tui.TestApp<TuiMsg>, mut state: TuiState, ev: terminal.Event, rx: [u8]) -> tui.Action needs { sql.Db } {
+    let routed = app.rt.route_event(ev)
+    let act: tui.Action = match routed {
+        .Some(ix) => match app.rt.msg_at(ix) {
+            .Some(m) => handle_msg(mut state, m),
+            .None => .None,
+        },
+        .None => handle_event(mut state, app.rt.view.focused, ev, rx),
+    }
+    state.sync_from_db()
+    let _ = app.draw { v => draw_tui(mut state, mut v) }
+    act
+}
+
+priv fn type_str(mut app: tui.TestApp<TuiMsg>, mut state: TuiState, text: str) needs { sql.Db } {
+    let i: u64 = 0
+    while i < text.len() {
+        let cp = text.scalar_at(i)
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: cp, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        i = std.text.next_grapheme(text, i)
+    }
+}
+
+priv fn assert_clean_frame(app: tui.TestApp<TuiMsg>) {
+    let lint = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+    assert lint.is_empty()
+    let audit = tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid)
+    assert audit.is_empty()
+    let focus = tui.audit_focus(app.rt)
+    assert focus.is_empty()
+}
+
+priv fn sample_today() -> Option<std.time.Date> {
+    match try std.time.parse_date("2026-12-30") {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+test "2-pane layout renders cleanly with zero audit issues at 120x36 and 80x24" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tui_data()?
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+        assert state.visible_sessions.len() == 2
+
+        let app_wide = tui.TestApp.new<TuiMsg>(120, 36)
+        let _ = app_wide.draw { v => draw_tui(mut state, mut v) }
+        assert_clean_frame(app_wide)
+        assert app_wide.contains("aglog tui")
+        assert app_wide.contains("Indexer Design")
+        assert app_wide.contains("Release Notes")
+        assert app_wide.contains("model=claude-opus")
+        assert app_wide.contains("total=200")
+        assert app_wide.contains("増分インデックス")
+
+        let app_min = tui.TestApp.new<TuiMsg>(80, 24)
+        let _ = app_min.draw { v => draw_tui(mut state, mut v) }
+        assert_clean_frame(app_min)
+        assert app_min.contains("Indexer Design")
+        assert app_min.contains("model=claude-opus")
+    }
+}
+
+test "search combines fuzzy picker matching and Japanese FTS5 content search" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tui_data()?
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+
+        let app = tui.TestApp.new<TuiMsg>(120, 36)
+        let _ = app.draw { v => draw_tui(mut state, mut v) }
+        assert app.rt.view.focused == state.search_id
+
+        // Fuzzy query matches title `Release Notes`.
+        type_str(mut app, mut state, "rlsnts")
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-codex-1"
+        assert app.contains("gpt-6.2-sol")
+
+        // Clear via Escape (does not quit while query is non-empty).
+        let act_clear = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert act_clear == .Redraw
+        assert state.search_input.is_empty()
+        assert state.visible_sessions.len() == 2
+
+        // Japanese body query hits `sess-claude-1` via FTS5.
+        type_str(mut app, mut state, "増分インデックス")
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-claude-1"
+        assert app.contains("model=claude-opus")
+    }
+}
+
+test "harness, date preset, project, and subagent filters update visible sessions" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tui_data()?
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+        let app = tui.TestApp.new<TuiMsg>(120, 36)
+        let _ = app.draw { v => draw_tui(mut state, mut v) }
+
+        // Cycle harness: All -> Claude -> Codex.
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.harness == .Claude
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-claude-1"
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'h', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.harness == .Codex
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-codex-1"
+
+        // Reset harness to All via remaining cycle clicks.
+        let _ = handle_msg(mut state, .CycleHarness)
+        let _ = handle_msg(mut state, .CycleHarness)
+        let _ = handle_msg(mut state, .CycleHarness)
+        state.sync_from_db()
+        assert state.harness == .All
+        assert state.visible_sessions.len() == 2
+
+        // Cycle date: All -> Today (`2026-12-30`) keeps only `sess-claude-1`.
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 'd', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.date_preset == .Today
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-claude-1"
+
+        // Reset date back to All by toggling through Last7d, Last30d, All.
+        let _ = handle_msg(mut state, .CycleDate)
+        let _ = handle_msg(mut state, .CycleDate)
+        let _ = handle_msg(mut state, .CycleDate)
+        state.sync_from_db()
+        assert state.date_preset == .All
+        assert state.visible_sessions.len() == 2
+
+        // Toggle subagents on -> 3 sessions.
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: 's', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+        assert state.include_subagents
+        assert state.visible_sessions.len() == 3
+
+        // Focus project input (Tab once from search_input) and filter to `other`.
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert app.rt.view.focused == state.project_id
+        type_str(mut app, mut state, "other")
+        assert state.visible_sessions.len() == 1
+        assert state.visible_sessions[0].id == "sess-codex-1"
+    }
+}
+
+test "navigation switches preview, PageDown scrolls preview, and empty Escape quits" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_tui_data()?
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+        let app = tui.TestApp.new<TuiMsg>(100, 24)
+        let _ = app.draw { v => draw_tui(mut state, mut v) }
+        assert state.selected_idx == 0
+        assert app.contains("claude-opus")
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.selected_idx == 1
+        assert app.contains("gpt-6.2-sol")
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.selected_idx == 0
+        assert state.preview_scroll == 0
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.preview_scroll == 8
+
+        let _ = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_PAGE_UP, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert state.preview_scroll == 0
+
+        let quit_act = step_event(mut app, mut state, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0, kind: terminal.KEY_PRESS }, b"")
+        assert quit_act == .Quit
+    }
+}
+
+test "external log escape sequences are sanitized via text_untrusted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        aglog.db.init_schema()?
+        let bad_title = "SafeTitle\u{1b}]2;pwned\u{1b}\\\u{07}\u{202E}"
+        let bad_body = "\u{1b}[31mRED\u{1b}[0m\u{1b}[2J clean-body \u{1b}]52;c;ZXZpbA==\u{07}\u{202E}"
+        let bad_cwd = "/repo/\u{1b}]2;cwdpwn\u{07}safe"
+        let bad_model = "mod\u{1b}[32mel\u{07}"
+        aglog.db.apply_session_update("sess-haz", .Claude, "/fx/h.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some(bad_cwd),
+            title: .Some(bad_title),
+            model: .Some(bad_model.clone()),
+            started_at: .Some("2026-12-30T10:00:00Z"),
+            updated_at: .Some("2026-12-30T10:01:00Z"),
+        }, 1)?
+        aglog.db.insert_messages("sess-haz", 0, [
+            aglog.domain.ParsedMessage { role: .Assistant, content: bad_body, timestamp: "2026-12-30T10:00:00Z", model: bad_model },
+        ])?
+
+        let state = TuiState.new(TuiConfig { today: sample_today() })
+        state.sync_from_db()
+        let app = tui.TestApp.new<TuiMsg>(120, 36)
+        let _ = app.draw { v => draw_tui(mut state, mut v) }
+        assert_clean_frame(app)
+
+        let screen = app.text()
+        assert screen.contains("SafeTitle")
+        assert screen.contains("clean-body")
+        assert !screen.contains("pwned")
+        assert !screen.contains("cwdpwn")
+        assert !screen.contains("ZXZpbA==")
+        assert !screen.contains("\u{07}")
+        assert !screen.contains("\u{202E}")
+        assert !screen.contains("\u{1b}")
+
+        let ansi = app.ansi_str()
+        assert !ansi.contains("pwned")
+        assert !ansi.contains("cwdpwn")
+        assert !ansi.contains("ZXZpbA==")
+        assert !ansi.contains("\u{1b}[2J")
+        assert !ansi.contains("\u{202E}")
+    }
+}
