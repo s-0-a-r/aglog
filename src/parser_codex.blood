@@ -1,7 +1,7 @@
 /// Fast-skip JSONL parser for Codex rollout sessions and `session_index.jsonl`.
 namespace aglog.parser.codex
 
-/// Line-level classification used to skip tool outputs and reasoning with zero allocations.
+/// Line-level classification for Codex messages, metadata, and tool events.
 @derive(Copy, Eq, Show)
 pub enum LineKind {
     Skip,
@@ -321,19 +321,137 @@ priv fn extract_output_text(out_c: std.json.Cursor) -> str fails { std.json.Bad 
     }
 }
 
-priv fn parse_codex_output_json(
-    bs: [u8],
-    trimmed: str,
+priv fn raw_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    if hay.len < prefix.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if hay[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_ends_with(hay: [u8], suffix: [u8]) -> bool {
+    if hay.len < suffix.len {
+        return false
+    }
+    let start = hay.len - suffix.len
+    for i in 0..suffix.len {
+        if hay[start + i] != suffix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_find_in(hay: [u8], max_len: u64, needle: [u8]) -> Option<u64> {
+    let lim = if max_len < hay.len { max_len } else { hay.len }
+    if needle.len == 0 {
+        return .Some(0u64)
+    }
+    if lim < needle.len {
+        return .None
+    }
+    let limit = lim - needle.len + 1
+    for i in 0..limit {
+        let matched = for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn raw_contains_in(hay: [u8], max_len: u64, needle: [u8]) -> bool {
+    raw_find_in(hay, max_len, needle) is .Some(_)
+}
+
+priv fn is_fast_header_only(raw: [u8]) -> bool {
+    raw_starts_with(raw, b"Script completed") && raw_ends_with(raw, b"Output:\\n")
+}
+
+priv fn is_fast_running(raw: [u8]) -> bool {
+    raw_starts_with(raw, b"Script running with cell ID ")
+}
+
+/// Zero-allocation check for Codex JSON tool outputs whose header reports `exit_code: 0`.
+pub fn is_fast_exit_zero(raw: [u8]) -> bool {
+    if raw_starts_with(raw, b"Script failed")
+        || raw_starts_with(raw, b"Script error:")
+        || is_fast_running(raw)
+    {
+        return false
+    }
+    let head_len: u64 = raw.len
+    if raw_find_in(raw, head_len, b"\\\"output\\\"") is .Some(pos) {
+        head_len = pos
+    }
+    if raw_find_in(raw, head_len, b"\\\"content\\\"") is .Some(pos) {
+        head_len = pos
+    }
+    if raw_find_in(raw, head_len, b"\\\"error\\\"") is .Some(pos) {
+        head_len = pos
+    }
+    if raw_find_in(raw, head_len, b"\\\"reason\\\"") is .Some(pos) {
+        head_len = pos
+    }
+    let has_zero = raw_contains_in(raw, head_len, b"\\\"exit_code\\\":0,")
+        || raw_contains_in(raw, head_len, b"\\\"exit_code\\\":0}")
+        || raw_contains_in(raw, head_len, b"\\\"exit_code\\\": 0,")
+        || raw_contains_in(raw, head_len, b"\\\"exit_code\\\": 0}")
+    if !has_zero {
+        return false
+    }
+    !raw_contains_in(raw, head_len, b"\\\"isError\\\":true")
+        && !raw_contains_in(raw, head_len, b"\\\"isError\\\": true")
+        && !raw_contains_in(raw, head_len, b"\\\"status\\\":\\\"rejected\\\"")
+        && !raw_contains_in(raw, head_len, b"\\\"status\\\":\\\"error\\\"")
+        && !raw_contains_in(raw, head_len, b"\\\"status\\\":\\\"failed\\\"")
+}
+
+priv fn parse_codex_json_object(
+    jo: std.json.Cursor,
+    fallback_text: str,
     call_id: str,
     ts: str,
 ) -> Option<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
-    let jo = std.json.Cursor.new(bs)
     if !(jo.kind()? is .Object) {
         return .None
     }
+    let status_raw = jo.opt_str_raw("status")?
+    if status_raw is .Some(sr) {
+        if aglog.jsonl.bytes_eq(sr, "fulfilled") {
+            if jo.opt_field("value")? is .Some(val_c) {
+                if val_c.kind()? is .Object {
+                    return parse_codex_json_object(val_c, fallback_text, call_id, ts)?
+                }
+            }
+        } else if aglog.jsonl.bytes_eq(sr, "rejected") {
+            let reason = jo.opt_str("reason")? ?? (jo.opt_str("error")? ?? fallback_text.clone())
+            let excerpt = if reason.trim().is_empty() {
+                "script rejected"
+            } else {
+                aglog.normalize.truncate_chars(reason.trim(), 497)
+            }
+            return .Some(aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Error,
+                exit_code: .None,
+                error_excerpt: excerpt,
+                timestamp: ts.clone(),
+            })
+        }
+    }
     let ec = jo.opt_i64("exit_code")?
     let is_err = jo.bool_or("isError", false)?
-    let status_raw = jo.opt_str_raw("status")?
     let status_err = match status_raw {
         .Some(sr) => aglog.jsonl.bytes_eq(sr, "error") || aglog.jsonl.bytes_eq(sr, "failed"),
         .None => false,
@@ -349,10 +467,18 @@ priv fn parse_codex_output_json(
             })
         }
         let body = jo.opt_str("error")? ?? (jo.opt_str("output")? ?? "")
-        let excerpt = if body.trim().is_empty() {
+        let body_final = if !body.is_empty() {
+            body
+        } else {
+            match jo.opt_field("content")? {
+                .Some(cc) => extract_output_text(cc)?,
+                .None => "",
+            }
+        }
+        let excerpt = if body_final.trim().is_empty() {
             "exit code $code"
         } else {
-            aglog.normalize.truncate_chars(body.trim(), 497)
+            aglog.normalize.truncate_chars(body_final.trim(), 497)
         }
         return .Some(aglog.domain.ParsedToolResult {
             call_id: call_id.clone(),
@@ -369,7 +495,7 @@ priv fn parse_codex_output_json(
         } else {
             match jo.opt_field("content")? {
                 .Some(cc) => extract_output_text(cc)?,
-                .None => trimmed.clone(),
+                .None => fallback_text.clone(),
             }
         }
         let excerpt = if body.trim().is_empty() {
@@ -394,27 +520,175 @@ priv fn parse_codex_output_json(
     })
 }
 
+priv fn parse_codex_output_json(
+    bs: [u8],
+    trimmed: str,
+    call_id: str,
+    ts: str,
+) -> Option<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
+    parse_codex_json_object(std.json.Cursor.new(bs), trimmed, call_id, ts)?
+}
+
 priv fn parse_codex_output(raw: str, call_id: str, ts: str) -> aglog.domain.ParsedToolResult {
     let trimmed = raw.trim()
-    if trimmed.starts_with("{") {
-        let bs: [u8] = trimmed
-        if (try parse_codex_output_json(bs, trimmed, call_id, ts)) is .Ok(.Some(res)) {
+    if trimmed.starts_with("Script failed") || trimmed.starts_with("Script error:") {
+        return aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: .None,
+            error_excerpt: aglog.normalize.truncate_chars(trimmed, 497),
+            timestamp: ts.clone(),
+        }
+    }
+    if trimmed.starts_with("Script running with cell ID ") {
+        return aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Running,
+            exit_code: .None,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        }
+    }
+    let payload = match std.text.find_sub_in(trimmed, 0, trimmed.len(), "\nOutput:\n") {
+        .Some(pos) => trimmed[(pos + 9)..trimmed.len()].trim(),
+        .None => trimmed,
+    }
+    if payload.starts_with("{") {
+        let bs: [u8] = payload
+        if (try parse_codex_output_json(bs, payload, call_id, ts)) is .Ok(.Some(res)) {
             return res
         }
     }
-    let ec = parse_exit_code_from_text(trimmed)
+    let ec = parse_exit_code_from_text(payload)
     match ec {
         .Some(code) if code != 0 => aglog.domain.ParsedToolResult {
             call_id: call_id.clone(),
             status: .Error,
             exit_code: .Some(code),
-            error_excerpt: aglog.normalize.truncate_chars(trimmed, 497),
+            error_excerpt: aglog.normalize.truncate_chars(payload, 497),
             timestamp: ts.clone(),
         },
         _ => aglog.domain.ParsedToolResult {
             call_id: call_id.clone(),
             status: .Ok,
             exit_code: ec,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        },
+    }
+}
+
+priv fn parse_codex_output_cursor(
+    oc: std.json.Cursor,
+    call_id: str,
+    ts: str,
+) -> aglog.domain.ParsedToolResult fails { std.json.Bad } {
+    match oc.kind()? {
+        .Str => {
+            let raw = oc.as_str_raw()?
+            if raw.len == 0 {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            if is_fast_running(raw) {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Running,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            if is_fast_exit_zero(raw) {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: .Some(0),
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            parse_codex_output(oc.as_str()?, call_id, ts)
+        }
+        .Array => {
+            let saw_running = false
+            let saw_ok_zero = false
+            let found_err = false
+            let err_exit: Option<i64> = .None
+            let err_excerpt = ""
+            let iter = oc
+            while iter.next_elem()? is .Some(elem) {
+                if found_err {
+                    break
+                }
+                if elem.kind()? is .Object {
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("text") && f.value.kind()? is .Str {
+                            let raw = f.value.as_str_raw()?
+                            if raw.len == 0 || is_fast_header_only(raw) {
+                                break
+                            }
+                            if is_fast_running(raw) {
+                                saw_running = true
+                                break
+                            }
+                            if is_fast_exit_zero(raw) {
+                                saw_ok_zero = true
+                                break
+                            }
+                            let res = parse_codex_output(f.value.as_str()?, "", "")
+                            if res.status is .Error {
+                                found_err = true
+                                err_exit = res.exit_code
+                                err_excerpt = res.error_excerpt
+                                break
+                            }
+                            if res.status is .Running {
+                                saw_running = true
+                            } else if res.exit_code == .Some(0) {
+                                saw_ok_zero = true
+                            }
+                            break
+                        }
+                    }
+                }
+            }
+            if found_err {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Error,
+                    exit_code: err_exit,
+                    error_excerpt: err_excerpt,
+                    timestamp: ts.clone(),
+                }
+            } else if saw_running {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Running,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            } else {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: if saw_ok_zero { .Some(0) } else { .None },
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+        }
+        _ => aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Ok,
+            exit_code: .None,
             error_excerpt: "",
             timestamp: ts.clone(),
         },
@@ -637,16 +911,18 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
             if call_id.is_empty() {
                 return .Skip
             }
-            let raw_out = match p.opt_field("output")? {
-                .Some(oc) => extract_output_text(oc)?,
-                .None => "",
-            }
             let meta = aglog.domain.SessionPatch {
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
+            if p.opt_field("output")? is .Some(oc) {
+                return .Record {
+                    meta,
+                    tool_results: [parse_codex_output_cursor(oc, call_id, ts)?],
+                }
+            }
             .Record {
                 meta,
-                tool_results: [parse_codex_output(raw_out, call_id, ts)],
+                tool_results: [parse_codex_output("", call_id, ts)],
             }
         }
         .TokenCount => {

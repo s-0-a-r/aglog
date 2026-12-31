@@ -161,6 +161,23 @@ test "V1 to V2 migration resets stale cursors and tool_errors_fts indexes only e
         delete_file_and_session("/p/s1.jsonl", "s1")?
         assert dump_tool_calls()?.is_empty()
         assert count_tool_error_fts("コンパイル失敗")? == 0
+
+        apply_session_update("s2", .Agy, "/p/s2.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        insert_tool_calls("s2", 0, [
+            aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 1", timestamp: "2026-12-31T01:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 2", timestamp: "2026-12-31T01:00:01Z" },
+        ])?
+        apply_tool_results("s2", [
+            aglog.domain.ParsedToolResult { call_id: "", status: .Running },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Ok, exit_code: .Some(0) },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Running },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Error, exit_code: .Some(1), error_excerpt: "running transition error" },
+        ])?
+        let agy_snaps = dump_tool_calls()?
+        assert agy_snaps.len() == 2
+        assert agy_snaps[0].status == "ok" && agy_snaps[0].exit_code == .Some(0)
+        assert agy_snaps[1].status == "error" && agy_snaps[1].exit_code == .Some(1)
+        assert count_tool_error_fts("transition")? == 1
     }
 }
 

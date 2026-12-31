@@ -1,7 +1,7 @@
 /// Fast-skip JSONL parser for Antigravity CLI and T3 Code Antigravity transcripts.
 namespace aglog.parser.agy
 
-/// Line-level classification used to skip `GENERIC` tool outputs without allocating.
+/// Line-level classification for Antigravity messages and tool results.
 @derive(Copy, Eq, Show)
 pub enum LineKind {
     Skip,

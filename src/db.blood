@@ -452,10 +452,17 @@ pub fn apply_tool_results(
                 ],
             )?
         } else {
-            let pending_id = sql.scalar_opt<i64>(
-                "SELECT id FROM tool_calls WHERE session_id = ?1 AND status = 'pending' ORDER BY call_seq ASC LIMIT 1",
-                [sql.text(session_id)],
-            )?
+            let pending_id = if r.status is .Running {
+                sql.scalar_opt<i64>(
+                    "SELECT id FROM tool_calls WHERE session_id = ?1 AND status = 'pending' ORDER BY call_seq ASC LIMIT 1",
+                    [sql.text(session_id)],
+                )?
+            } else {
+                sql.scalar_opt<i64>(
+                    "SELECT id FROM tool_calls WHERE session_id = ?1 AND status IN ('pending', 'running') ORDER BY call_seq ASC LIMIT 1",
+                    [sql.text(session_id)],
+                )?
+            }
             if pending_id is .Some(row_id) {
                 let _ = sql.exec(
                     "UPDATE tool_calls SET status = ?2, exit_code = ?3, error_excerpt = ?4, error_cjk_bigrams = ?5 WHERE id = ?1",

@@ -16,6 +16,11 @@ priv fn budget_agy_skip(line: [u8], path: str) -> bool fails { std.json.Bad } {
     aglog.parser.agy.parse_line(line, path)? is .Skip
 }
 
+@budget(max_heap_allocs: 0)
+priv fn budget_codex_fast_exit_zero(raw: [u8]) -> bool {
+    aglog.parser.codex.is_fast_exit_zero(raw)
+}
+
 test "claude skip paths allocate zero heap bytes" {
     let state = aglog.parser.claude.ParserState { last_assistant_msg_id: "msg_dup" }
     let p = "/u/.claude/projects/proj/s1.jsonl"
@@ -34,6 +39,12 @@ test "codex skip paths allocate zero heap bytes" {
     assert budget_codex_skip(b"{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"sys\"}]}}", p, mut state)?
     assert budget_codex_skip(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"stdout\":\"huge\"}}}", p, mut state)?
     assert budget_codex_skip(b"{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":5}}}", p, mut state)?
+    assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"huge stdout\\\"}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":1,\\\"output\\\":\\\"{\\\\\\\"exit_code\\\\\\\":0,}\\\"}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"isError\\\":true}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":\\\"boom\\\"}")
+    assert !budget_codex_fast_exit_zero(b"Script failed: boom")
+    assert !budget_codex_fast_exit_zero(b"Script running with cell ID 12")
 }
 
 test "agy skip paths allocate zero heap bytes" {
@@ -256,6 +267,46 @@ test "all three parsers extract tool calls, categories, statuses, and bounded er
     )?
     let .Record { tool_results: cx_txt_rs, .. } = ev_co_txt else { assert false; return }
     assert cx_txt_rs.len() == 1 && cx_txt_rs[0].status == .Error && cx_txt_rs[0].exit_code == .Some(3)
+
+    let ev_co_wrap_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:06Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c4\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\\n{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":1,\\\"output\\\":\\\"nested boom\\\"}}\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_we_rs, .. } = ev_co_wrap_err else { assert false; return }
+    assert cx_we_rs.len() == 1 && cx_we_rs[0].status == .Error && cx_we_rs[0].exit_code == .Some(1) && cx_we_rs[0].error_excerpt == "nested boom"
+
+    let ev_co_wrap_fail = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:07Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c5\",\"output\":\"Script failed: syntax error\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_wf_rs, .. } = ev_co_wrap_fail else { assert false; return }
+    assert cx_wf_rs.len() == 1 && cx_wf_rs[0].status == .Error && cx_wf_rs[0].error_excerpt == "Script failed: syntax error"
+
+    let ev_co_wrap_run = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:08Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c6\",\"output\":\"Script running with cell ID 12\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_wr_rs, .. } = ev_co_wrap_run else { assert false; return }
+    assert cx_wr_rs.len() == 1 && cx_wr_rs[0].status == .Running
+
+    let ev_co_wrap_rej = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:09Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c7\",\"output\":\"Script completed\\nWall time 0.0 seconds\\nOutput:\\n\\n{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":\\\"timed out\\\"}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_wrj_rs, .. } = ev_co_wrap_rej else { assert false; return }
+    assert cx_wrj_rs.len() == 1 && cx_wrj_rs[0].status == .Error && cx_wrj_rs[0].error_excerpt == "timed out"
+
+    let ev_co_multi = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:10Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c8\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nWall time 0.8 seconds\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}}\"},{\"type\":\"input_text\",\"text\":\"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":2,\\\"output\\\":\\\"second item failed\\\"}}\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_multi_rs, .. } = ev_co_multi else { assert false; return }
+    assert cx_multi_rs.len() == 1 && cx_multi_rs[0].status == .Error && cx_multi_rs[0].exit_code == .Some(2) && cx_multi_rs[0].error_excerpt == "second item failed"
 
     let agy_path = "/u/.gemini/antigravity-cli/brain/c9/.system_generated/logs/transcript.jsonl"
     let ev_pr = aglog.parser.agy.parse_line(
