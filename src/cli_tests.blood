@@ -360,6 +360,48 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert er.hits[0].tool_name == "Bash"
             assert er.hits[0].error_excerpt == "失敗 permission denied"
         }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["show", "s1", "--tools", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("tool_calls (1):")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["tools", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Bash")
+            assert out.contains("TOTAL")
+            assert !out.contains("\n\n")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["errors", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("失敗 permission denied")
+            assert out.contains("1 errors (")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = [
+                "tools", "--json",
+                "--db-path", "/cache/aglog/m2-tools-autosync.db",
+                "--claude-dir", "/fx/claude",
+                "--codex-dir", "/fx/none",
+                "--codex-index", "/fx/none.jsonl",
+                "--agy-dir", "/fx/none",
+                "--agy-t3-dir", "/fx/none",
+            ]
+            assert run_cli(args) == 0
+            let tr = std.json.decode<aglog.query.ToolsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert tr.totals.calls == 1
+        }
     }
 }
 

@@ -398,3 +398,75 @@ test "errors searches Japanese and English excerpts, filters metadata, and forma
         assert by_date.hits[0].session_id == "claude-alpha-1"
     }
 }
+
+test "tools, errors, and show cover subagent direct view, fractional rates, rate tie-breaks, and metadata fallbacks" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let direct_sub = show(.{ session_id: "claude-alpha-2", include_tools: true })?
+        assert direct_sub.tool_calls.len() == 1
+        assert direct_sub.tool_calls[0].call_id == "tu4"
+
+        aglog.db.apply_session_update("codex-sub-1", .Codex, "/p/xs1.jsonl", aglog.domain.SessionPatch {
+            is_subagent: .Some(true),
+            started_at: .Some("2026-12-29T00:00:00Z"),
+        }, 0)?
+        aglog.db.insert_tool_calls("codex-sub-1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "cs1", tool_name: "exec", tool_category: .Shell, arg_summary: "sub cmd", timestamp: "" },
+        ])?
+        aglog.db.apply_tool_results("codex-sub-1", [
+            aglog.domain.ParsedToolResult { call_id: "cs1", status: .Error, exit_code: .Some(1), error_excerpt: "subagent codex err" },
+        ])?
+
+        let default_tools = tools(.{})?
+        assert default_tools.totals.calls == 6
+        let default_errs = errors(.{})?
+        assert default_errs.count == 2
+
+        let .Ok(dr_29) = parse_date_range(.Some("2026-12-29"), .Some("2026-12-29")) else { assert false; return }
+        let sub_proj = tools(.{ group_by: .Project, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_proj.buckets.len() == 1
+        assert sub_proj.buckets[0].key == "unknown"
+        let sub_model = tools(.{ group_by: .Model, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_model.buckets.len() == 1
+        assert sub_model.buckets[0].key == "unknown"
+        let sub_day = tools(.{ group_by: .Day, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_day.buckets.len() == 1
+        assert sub_day.buckets[0].key == "2026-12-29"
+        let sub_errs = errors(.{ dates: dr_29, include_subagents: true })?
+        assert sub_errs.count == 1
+        assert sub_errs.hits[0].call_id == "cs1"
+
+        aglog.db.apply_session_update("rate-s1", .Claude, "/p/r1.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some("/work/rates"),
+            model: .Some("claude-opus"),
+            started_at: .Some("2026-12-27T00:00:00Z"),
+        }, 0)?
+        aglog.db.insert_tool_calls("rate-s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "rf1", tool_name: "FracTool", tool_category: .Other, arg_summary: "a", timestamp: "2026-12-27T01:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "rf2", tool_name: "FracTool", tool_category: .Other, arg_summary: "b", timestamp: "2026-12-27T01:01:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "rf3", tool_name: "FracTool", tool_category: .Other, arg_summary: "c", timestamp: "2026-12-27T01:02:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "tb1", tool_name: "TieBig", tool_category: .Other, arg_summary: "d", timestamp: "2026-12-27T02:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "tb2", tool_name: "TieBig", tool_category: .Other, arg_summary: "e", timestamp: "2026-12-27T02:01:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "ts1", tool_name: "TieSmall", tool_category: .Other, arg_summary: "f", timestamp: "2026-12-27T03:00:00Z" },
+        ])?
+        aglog.db.apply_tool_results("rate-s1", [
+            aglog.domain.ParsedToolResult { call_id: "rf1", status: .Error, error_excerpt: "frac err" },
+            aglog.domain.ParsedToolResult { call_id: "rf2", status: .Ok },
+            aglog.domain.ParsedToolResult { call_id: "rf3", status: .Ok },
+            aglog.domain.ParsedToolResult { call_id: "tb1", status: .Error, error_excerpt: "tie big 1" },
+            aglog.domain.ParsedToolResult { call_id: "tb2", status: .Error, error_excerpt: "tie big 2" },
+            aglog.domain.ParsedToolResult { call_id: "ts1", status: .Error, error_excerpt: "tie small" },
+        ])?
+
+        let .Ok(dr_27) = parse_date_range(.Some("2026-12-27"), .Some("2026-12-27")) else { assert false; return }
+        let by_rate = tools(.{ harness: .Some(.Claude), dates: dr_27, sort_by: .Rate })?
+        assert by_rate.buckets.len() == 3
+        assert by_rate.buckets[0].key == "TieBig"
+        assert by_rate.buckets[1].key == "TieSmall"
+        assert by_rate.buckets[2].key == "FracTool"
+        assert by_rate.buckets[2].error_rate_pct == 33.3f64
+        let txt = format_tools(by_rate)
+        assert txt.contains("33.3%")
+    }
+}
