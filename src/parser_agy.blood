@@ -7,6 +7,7 @@ pub enum LineKind {
     Skip,
     UserInput,
     PlannerResponse,
+    Generic,
     Step0SystemMessage,
 }
 
@@ -102,6 +103,8 @@ pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
                 return .UserInput
             } else if aglog.jsonl.bytes_eq(raw, "PLANNER_RESPONSE") {
                 return .PlannerResponse
+            } else if aglog.jsonl.bytes_eq(raw, "GENERIC") {
+                return .Generic
             } else if aglog.jsonl.bytes_eq(raw, "SYSTEM_MESSAGE") {
                 if saw_step_index {
                     return if step_is_zero { .Step0SystemMessage } else { .Skip }
@@ -113,6 +116,54 @@ pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
         }
     }
     .Skip
+}
+
+priv fn extract_agy_arg_summary(args_c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(args_c.kind()? is .Object) {
+        return ""
+    }
+    let keys: Vec<str> = ["CommandLine", "Path", "query", "name", "toolSummary", "Prompt"]
+    for k in keys {
+        if args_c.opt_field(k)? is .Some(vc) {
+            if vc.kind()? is .Str {
+                let v = vc.as_str()?
+                if !v.is_empty() {
+                    return aglog.normalize.single_line_snippet(v, 160)
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn extract_agy_tool_calls(root: std.json.Cursor, ts: str) -> Vec<aglog.domain.ParsedToolCall> fails { std.json.Bad } {
+    let calls: Vec<aglog.domain.ParsedToolCall> = []
+    let .Some(tc_arr) = root.opt_field("tool_calls")? else {
+        return calls
+    }
+    if !(tc_arr.kind()? is .Array) {
+        return calls
+    }
+    let iter = tc_arr
+    while iter.next_elem()? is .Some(elem) {
+        if elem.kind()? is .Object {
+            let name = elem.opt_str("name")? ?? ""
+            if !name.is_empty() {
+                let summary = match elem.opt_field("args")? {
+                    .Some(ac) => extract_agy_arg_summary(ac)?,
+                    .None => "",
+                }
+                calls.push(aglog.domain.ParsedToolCall {
+                    call_id: "",
+                    tool_name: name.clone(),
+                    tool_category: aglog.domain.classify_tool_category(name),
+                    arg_summary: summary,
+                    timestamp: ts.clone(),
+                })
+            }
+        }
+    }
+    calls
 }
 
 /// Parse one Antigravity CLI or T3 Code Antigravity transcript JSONL line.
@@ -151,14 +202,14 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
             if text.is_empty() {
                 .SessionMeta(meta)
             } else {
-                .Message {
-                    msg: aglog.domain.ParsedMessage {
+                .Record {
+                    meta,
+                    msg: .Some(aglog.domain.ParsedMessage {
                         role: .User,
                         content: text,
                         timestamp: ts,
                         is_sidechain: is_sub,
-                    },
-                    meta,
+                    }),
                 }
             }
         }
@@ -174,6 +225,7 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
             }
             let raw = root.opt_str("content")? ?? ""
             let text = if raw.is_empty() { "" } else { aglog.normalize.strip_wrappers(raw) }
+            let tool_calls = extract_agy_tool_calls(root, ts)?
             let meta = aglog.domain.SessionPatch {
                 session_id: .Some(sid),
                 model: if model.is_empty() { .None } else { .Some(model.clone()) },
@@ -181,19 +233,96 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 token_delta: tokens,
             }
-            if text.is_empty() {
+            let msg: Option<aglog.domain.ParsedMessage> = if text.is_empty() {
+                .None
+            } else {
+                .Some(aglog.domain.ParsedMessage {
+                    role: .Assistant,
+                    content: text,
+                    timestamp: ts,
+                    model,
+                    tokens,
+                })
+            }
+            if msg is .None && tool_calls.is_empty() {
                 .SessionMeta(meta)
             } else {
-                .Message {
-                    msg: aglog.domain.ParsedMessage {
-                        role: .Assistant,
-                        content: text,
-                        timestamp: ts,
-                        model,
-                        tokens,
-                    },
+                .Record {
                     meta,
+                    msg,
+                    tool_calls,
                 }
+            }
+        }
+        .Generic => {
+            let root = std.json.Cursor.new(line)
+            let saw_status = false
+            let is_done = false
+            let is_running = false
+            let is_err_status = false
+            let has_error = false
+            let exit_code: Option<i64> = .None
+            let iter = root
+            while iter.next_field()? is .Some(f) {
+                if f.key_eq("status") && f.value.kind()? is .Str {
+                    let sr = f.value.as_str_raw()?
+                    if aglog.jsonl.bytes_eq(sr, "DONE") {
+                        saw_status = true
+                        is_done = true
+                    } else if aglog.jsonl.bytes_eq(sr, "RUNNING") {
+                        saw_status = true
+                        is_running = true
+                    } else if aglog.jsonl.bytes_eq(sr, "ERROR") {
+                        saw_status = true
+                        is_err_status = true
+                    }
+                } else if f.key_eq("error") && f.value.kind()? is .Str {
+                    if f.value.as_str_raw()?.len > 0 {
+                        has_error = true
+                    }
+                } else if f.key_eq("exit_code") && f.value.kind()? is .Number {
+                    exit_code = .Some(f.value.as_i64()?)
+                }
+            }
+            let nonzero_exit = match exit_code {
+                .Some(ec) => ec != 0,
+                .None => false,
+            }
+            if !saw_status && !has_error && !nonzero_exit {
+                return .Skip
+            }
+            let sid = conversation_id_from_path(path)
+            let ts = root.opt_str("created_at")? ?? ""
+            let meta = aglog.domain.SessionPatch {
+                session_id: .Some(sid),
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            let (status, err_excerpt): (aglog.domain.ToolStatus, str) = if is_err_status || has_error || nonzero_exit {
+                let raw_err = if has_error { root.opt_str("error")? ?? "" } else { "" }
+                let ex = if !raw_err.trim().is_empty() {
+                    aglog.normalize.truncate_chars(raw_err.trim(), 497)
+                } else if exit_code is .Some(ec) {
+                    "exit code $ec"
+                } else {
+                    "tool error"
+                }
+                (.Error, ex)
+            } else if is_done {
+                (.Ok, "")
+            } else if is_running {
+                (.Running, "")
+            } else {
+                return .Skip
+            }
+            .Record {
+                meta,
+                tool_results: [aglog.domain.ParsedToolResult {
+                    call_id: "",
+                    status,
+                    exit_code,
+                    error_excerpt: err_excerpt,
+                    timestamp: ts,
+                }],
             }
         }
     }

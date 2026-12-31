@@ -46,7 +46,7 @@ test "run_cli index runs initial, skip, and append syncs end to end" {
         let claude_file = "/fx/claude/proj/s1.jsonl"
         std.sys.write_text(
             claude_file,
-            "{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-30T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"増分インデックスの確認\"}]}}\n",
+            "{\"type\":\"user\",\"sessionId\":\"s1\",\"cwd\":\"/repo\",\"timestamp\":\"2026-12-30T00:00:01Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"増分インデックスの確認\"}]}}\n{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:02Z\",\"message\":{\"id\":\"m0\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu0\",\"name\":\"Bash\",\"input\":{\"command\":\"ls\"}}]}}\n",
         )?
         std.sys.write_text(
             "/fx/codex/2026/12/30/r1.jsonl",
@@ -85,6 +85,7 @@ test "run_cli index runs initial, skip, and append syncs end to end" {
             assert report.reindexed_files == 4
             assert report.skipped_files == 0
             assert report.indexed_messages == 4
+            assert report.indexed_tool_calls == 1
             assert report.failed_files == 0
         }
 

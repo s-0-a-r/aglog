@@ -27,20 +27,26 @@ priv fn snapshot_matches_full_oracle(
     cfg: aglog.discover.SourceConfig,
     inc_sessions: [aglog.db.SessionSnapshot],
     inc_messages: [aglog.db.MessageSnapshot],
+    inc_tools: [aglog.db.ToolCallSnapshot],
     inc_jp: u64,
     inc_en: u64,
+    inc_err_fts: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let res: Option<bool> = try {
         provide { sql.sqlite.Memory } {
             let _ = sync(cfg, .{ full: true })?
             let full_sessions = aglog.db.dump_sessions()?
             let full_messages = aglog.db.dump_messages()?
+            let full_tools = aglog.db.dump_tool_calls()?
             let full_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
             let full_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
+            let full_err_fts = aglog.db.count_tool_error_fts("失敗")?
             inc_sessions == full_sessions.view_of()
                 && inc_messages == full_messages.view_of()
+                && inc_tools == full_tools.view_of()
                 && inc_jp == full_jp
                 && inc_en == full_en
+                && inc_err_fts == full_err_fts
         }
     }
     res ?? false
@@ -107,14 +113,21 @@ test "verify incremental sync matches full reindex across append, partial line, 
                                 // Append complete valid turns + skipped blob.
                                 let ts = "2026-12-30T00:00:1${seq}Z"
                                 let mid = "m${seq}"
+                                let tid = "tu${seq}"
                                 let chunk = "{\"type\":\"api-request-blob\",\"body\":\"ignored\"}\n"
                                 chunk.push(make_claude_assistant("s1", mid, "alpha 増分 reply $seq", ts, 7))
+                                chunk.push("{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"$ts\",\"message\":{\"id\":\"$mid\",\"content\":[{\"type\":\"tool_use\",\"id\":\"$tid\",\"name\":\"Bash\",\"input\":{\"command\":\"echo $seq\"}}]}}\n")
                                 append_file_text(claude_path, chunk)?
                                 append_file_text(codex_path, make_codex_user("alpha codex $seq", ts))?
                                 let r = sync(cfg, .{})?
                                 if r.processed_files < 2 {
                                     ok = false
                                 }
+                                append_file_text(
+                                    claude_path,
+                                    "{\"type\":\"user\",\"sessionId\":\"s1\",\"timestamp\":\"$ts\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$tid\",\"is_error\":true,\"content\":\"失敗 $seq\"}]}}\n",
+                                )?
+                                let _ = sync(cfg, .{})?
                                 saw_append = true
                                 seq += 1
                             }
@@ -179,14 +192,18 @@ test "verify incremental sync matches full reindex across append, partial line, 
                     if ok {
                         let inc_s = aglog.db.dump_sessions()?
                         let inc_m = aglog.db.dump_messages()?
+                        let inc_t = aglog.db.dump_tool_calls()?
                         let inc_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
                         let inc_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
+                        let inc_err_fts = aglog.db.count_tool_error_fts("失敗")?
                         ok = snapshot_matches_full_oracle(
                             cfg,
                             inc_s.view_of(),
                             inc_m.view_of(),
+                            inc_t.view_of(),
                             inc_jp,
                             inc_en,
+                            inc_err_fts,
                         )
                     }
                 }

@@ -12,6 +12,8 @@ pub enum LineKind {
     ItemCompletedUser,
     AssistantMessage,
     TokenCount,
+    ToolCall,
+    ToolOutput,
 }
 
 /// Per-file parser state tracking the active model reported by `turn_context`.
@@ -67,8 +69,17 @@ priv fn classify_response_payload(p: std.json.Cursor) -> LineKind fails { std.js
     let iter = p
     while iter.next_field()? is .Some(f) {
         if f.key_eq("type") {
-            if f.value.kind()? is .Str && aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "message") {
-                is_message = true
+            if f.value.kind()? is .Str {
+                let tr = f.value.as_str_raw()?
+                if aglog.jsonl.bytes_eq(tr, "custom_tool_call") || aglog.jsonl.bytes_eq(tr, "function_call") {
+                    return .ToolCall
+                } else if aglog.jsonl.bytes_eq(tr, "custom_tool_call_output") || aglog.jsonl.bytes_eq(tr, "function_call_output") {
+                    return .ToolOutput
+                } else if aglog.jsonl.bytes_eq(tr, "message") {
+                    is_message = true
+                } else {
+                    return .Skip
+                }
             } else {
                 return .Skip
             }
@@ -206,6 +217,210 @@ pub fn session_id_for_path(path: str, meta_id: str) -> str {
     stem
 }
 
+priv fn parse_signed_prefix(s: str, start: u64) -> Option<i64> {
+    let bs: [u8] = s
+    let n = bs.len
+    let i = start
+    while i < n && (bs[i] == 32u8 || bs[i] == 9u8) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let neg = false
+    if bs[i] == 45u8 {
+        neg = true
+        i += 1
+    }
+    let saw_digit = false
+    let acc: i64 = 0
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        saw_digit = true
+        acc = acc.saturating_mul(10).saturating_add((bs[i] - 48u8).to_i64())
+        i += 1
+    }
+    if !saw_digit {
+        return .None
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn parse_exit_code_from_text(text: str) -> Option<i64> {
+    let head = aglog.normalize.truncate_chars(text, 400)
+    if std.text.find_sub_in(head, 0, head.len(), "Exit code: ") is .Some(at) {
+        return parse_signed_prefix(head, at + 11)
+    }
+    if std.text.find_sub_in(head, 0, head.len(), "Process exited with code ") is .Some(at) {
+        return parse_signed_prefix(head, at + 25)
+    }
+    .None
+}
+
+priv fn summarize_codex_arg_json(bs: [u8]) -> Option<str> fails { std.json.Bad } {
+    let keys: Vec<str> = ["command", "cmd", "path", "file_path", "query", "cell_id"]
+    let c = std.json.Cursor.new(bs)
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    for k in keys {
+        if c.opt_field(k)? is .Some(vc) {
+            if vc.kind()? is .Str {
+                let v = vc.as_str()?
+                if !v.is_empty() {
+                    return .Some(aglog.normalize.single_line_snippet(v, 160))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn summarize_codex_arg(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("{") {
+        let bs: [u8] = trimmed
+        if (try summarize_codex_arg_json(bs)) is .Ok(.Some(s)) {
+            return s
+        }
+    }
+    aglog.normalize.single_line_snippet(trimmed, 160)
+}
+
+priv fn extract_output_text(out_c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match out_c.kind()? {
+        .Str => out_c.as_str()?,
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let iter = out_c
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let text_val: Option<str> = .None
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("text") && f.value.kind()? is .Str {
+                            text_val = .Some(f.value.as_str()?)
+                            break
+                        }
+                    }
+                    if text_val is .Some(t) {
+                        if !t.is_empty() {
+                            if !out.is_empty() {
+                                out.push_byte(10u8)
+                            }
+                            out.push_str(t)
+                        }
+                    }
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        _ => "",
+    }
+}
+
+priv fn parse_codex_output_json(
+    bs: [u8],
+    trimmed: str,
+    call_id: str,
+    ts: str,
+) -> Option<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
+    let jo = std.json.Cursor.new(bs)
+    if !(jo.kind()? is .Object) {
+        return .None
+    }
+    let ec = jo.opt_i64("exit_code")?
+    let is_err = jo.bool_or("isError", false)?
+    let status_raw = jo.opt_str_raw("status")?
+    let status_err = match status_raw {
+        .Some(sr) => aglog.jsonl.bytes_eq(sr, "error") || aglog.jsonl.bytes_eq(sr, "failed"),
+        .None => false,
+    }
+    if ec is .Some(code) {
+        if code == 0 && !is_err && !status_err {
+            return .Some(aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Ok,
+                exit_code: .Some(0),
+                error_excerpt: "",
+                timestamp: ts.clone(),
+            })
+        }
+        let body = jo.opt_str("error")? ?? (jo.opt_str("output")? ?? "")
+        let excerpt = if body.trim().is_empty() {
+            "exit code $code"
+        } else {
+            aglog.normalize.truncate_chars(body.trim(), 497)
+        }
+        return .Some(aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: .Some(code),
+            error_excerpt: excerpt,
+            timestamp: ts.clone(),
+        })
+    }
+    if is_err || status_err {
+        let err_field = jo.opt_str("error")? ?? ""
+        let body = if !err_field.is_empty() {
+            err_field
+        } else {
+            match jo.opt_field("content")? {
+                .Some(cc) => extract_output_text(cc)?,
+                .None => trimmed.clone(),
+            }
+        }
+        let excerpt = if body.trim().is_empty() {
+            "tool error"
+        } else {
+            aglog.normalize.truncate_chars(body.trim(), 497)
+        }
+        return .Some(aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: ec,
+            error_excerpt: excerpt,
+            timestamp: ts.clone(),
+        })
+    }
+    .Some(aglog.domain.ParsedToolResult {
+        call_id: call_id.clone(),
+        status: .Ok,
+        exit_code: .None,
+        error_excerpt: "",
+        timestamp: ts.clone(),
+    })
+}
+
+priv fn parse_codex_output(raw: str, call_id: str, ts: str) -> aglog.domain.ParsedToolResult {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("{") {
+        let bs: [u8] = trimmed
+        if (try parse_codex_output_json(bs, trimmed, call_id, ts)) is .Ok(.Some(res)) {
+            return res
+        }
+    }
+    let ec = parse_exit_code_from_text(trimmed)
+    match ec {
+        .Some(code) if code != 0 => aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: .Some(code),
+            error_excerpt: aglog.normalize.truncate_chars(trimmed, 497),
+            timestamp: ts.clone(),
+        },
+        _ => aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Ok,
+            exit_code: ec,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        },
+    }
+}
+
 /// Parse one Codex rollout JSONL line, updating `state.current_model`.
 pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain.ParseEvent fails { std.json.Bad } {
     let kind = classify(line)?
@@ -289,13 +504,13 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .User,
                     content: text,
                     timestamp: ts,
-                },
-                meta,
+                }),
             }
         }
         .ItemCompletedUser => {
@@ -320,14 +535,14 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .User,
                     content: text,
                     timestamp: ts,
                     external_id: ext_id,
-                },
-                meta,
+                }),
             }
         }
         .AssistantMessage => {
@@ -349,15 +564,15 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .Assistant,
                     content: text,
                     timestamp: ts,
                     model: state.current_model.clone(),
                     external_id: ext_id,
-                },
-                meta,
+                }),
             }
         }
         .AgentMessage => {
@@ -375,14 +590,63 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .Assistant,
                     content: text,
                     timestamp: ts,
                     model: state.current_model.clone(),
-                },
+                }),
+            }
+        }
+        .ToolCall => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let name = p.opt_str("name")? ?? ""
+            if name.is_empty() {
+                return .Skip
+            }
+            let call_id = p.opt_str("call_id")? ?? (p.opt_str("id")? ?? "")
+            let raw_arg = p.opt_str("input")? ?? (p.opt_str("arguments")? ?? "")
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Record {
                 meta,
+                tool_calls: [aglog.domain.ParsedToolCall {
+                    call_id,
+                    tool_name: name.clone(),
+                    tool_category: aglog.domain.classify_tool_category(name),
+                    arg_summary: summarize_codex_arg(raw_arg),
+                    timestamp: ts,
+                }],
+            }
+        }
+        .ToolOutput => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let call_id = p.opt_str("call_id")? ?? ""
+            if call_id.is_empty() {
+                return .Skip
+            }
+            let raw_out = match p.opt_field("output")? {
+                .Some(oc) => extract_output_text(oc)?,
+                .None => "",
+            }
+            let meta = aglog.domain.SessionPatch {
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Record {
+                meta,
+                tool_results: [parse_codex_output(raw_out, call_id, ts)],
             }
         }
         .TokenCount => {
