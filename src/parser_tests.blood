@@ -40,8 +40,16 @@ test "codex skip paths allocate zero heap bytes" {
     assert budget_codex_skip(b"{\"type\":\"event_msg\",\"payload\":{\"type\":\"item_completed\",\"item\":{\"type\":\"CommandExecution\",\"stdout\":\"huge\"}}}", p, mut state)?
     assert budget_codex_skip(b"{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":5}}}", p, mut state)?
     assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"huge stdout\\\"}}")
+    assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"huge \\\\\\\"quoted\\\\\\\" \\\\\\\\ stdout\\\"}}")
+    assert budget_codex_fast_exit_zero(b"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\\n{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}}")
     assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":1,\\\"output\\\":\\\"{\\\\\\\"exit_code\\\\\\\":0,}\\\"}}")
     assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"isError\\\":true}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\",\\\"isError\\\":true}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\",\\\"status\\\":\\\"error\\\"}")
+    assert !budget_codex_fast_exit_zero(b"Exit code: 1\\n{\\\"exit_code\\\":0}")
+    assert !budget_codex_fast_exit_zero(b"[{\\\"exit_code\\\":0}]")
+    assert !budget_codex_fast_exit_zero(b"{\\\"head\\\":\\\"x\\\",\\\"result\\\":{\\\"exit_code\\\":0}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"other\\\",\\\"value\\\":{\\\"exit_code\\\":0}}")
     assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":\\\"boom\\\"}")
     assert !budget_codex_fast_exit_zero(b"Script failed: boom")
     assert !budget_codex_fast_exit_zero(b"Script running with cell ID 12")
@@ -307,6 +315,46 @@ test "all three parsers extract tool calls, categories, statuses, and bounded er
     )?
     let .Record { tool_results: cx_multi_rs, .. } = ev_co_multi else { assert false; return }
     assert cx_multi_rs.len() == 1 && cx_multi_rs[0].status == .Error && cx_multi_rs[0].exit_code == .Some(2) && cx_multi_rs[0].error_excerpt == "second item failed"
+
+    let ev_co_late_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:11Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c9\",\"output\":\"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\",\\\"isError\\\":true}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_late_rs, .. } = ev_co_late_err else { assert false; return }
+    assert cx_late_rs.len() == 1 && cx_late_rs[0].status == .Error && cx_late_rs[0].exit_code == .Some(0)
+
+    let ev_co_hdr_ec = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:12Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c10\",\"output\":\"Exit code: 1\\nWall time: 0.2 seconds\\nOutput:\\ncommand failed\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_hdr_rs, .. } = ev_co_hdr_ec else { assert false; return }
+    assert cx_hdr_rs.len() == 1 && cx_hdr_rs[0].status == .Error && cx_hdr_rs[0].exit_code == .Some(1) && cx_hdr_rs[0].error_excerpt == "command failed"
+
+    let ev_co_proc_ec = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:13Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c11\",\"output\":\"Chunk ID: c1\\nWall time: 0.1 seconds\\nProcess exited with code 127\\nOutput:\\nnot found\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_proc_rs, .. } = ev_co_proc_ec else { assert false; return }
+    assert cx_proc_rs.len() == 1 && cx_proc_rs[0].status == .Error && cx_proc_rs[0].exit_code == .Some(127) && cx_proc_rs[0].error_excerpt == "not found"
+
+    let ev_co_fake_json = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:14Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c12\",\"output\":\"Exit code: 1\\n{\\\"exit_code\\\":0}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_fake_rs, .. } = ev_co_fake_json else { assert false; return }
+    assert cx_fake_rs.len() == 1 && cx_fake_rs[0].status == .Error && cx_fake_rs[0].exit_code == .Some(1)
+
+    let ev_co_arr_json = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:15Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c13\",\"output\":\"[{\\\"exit_code\\\":0}]\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_arr_rs, .. } = ev_co_arr_json else { assert false; return }
+    assert cx_arr_rs.len() == 1 && cx_arr_rs[0].status == .Ok && cx_arr_rs[0].exit_code is .None
 
     let agy_path = "/u/.gemini/antigravity-cli/brain/c9/.system_generated/logs/transcript.jsonl"
     let ev_pr = aglog.parser.agy.parse_line(

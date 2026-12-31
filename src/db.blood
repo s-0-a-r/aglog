@@ -129,7 +129,7 @@ WHEN old.error_excerpt != '' BEGIN
     VALUES ('delete', old.id, old.error_excerpt, old.error_cjk_bigrams);
 END;
 
-CREATE TRIGGER IF NOT EXISTS tool_calls_au_del AFTER UPDATE OF error_excerpt, error_cjk_bigrams ON tool_calls
+CREATE TRIGGER IF NOT EXISTS tool_calls_au_del BEFORE UPDATE OF error_excerpt, error_cjk_bigrams ON tool_calls
 WHEN old.error_excerpt != '' BEGIN
     INSERT INTO tool_errors_fts(tool_errors_fts, rowid, error_excerpt, error_cjk_bigrams)
     VALUES ('delete', old.id, old.error_excerpt, old.error_cjk_bigrams);

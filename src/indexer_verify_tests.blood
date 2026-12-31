@@ -289,3 +289,48 @@ test "sync indexes colliding codex branches, 2-meta subagent rollouts, and copie
         }
     }
 }
+
+test "sync preserves Antigravity FIFO ordering across repeated RUNNING events and matches full reindex" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs")?
+        let agy_path = "/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        let turn1 = make_agy_user("alpha start", "2026-12-31T00:00:00Z")
+        turn1.push("{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:01Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"step 1\"}}]}\n")
+        turn1.push("{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-31T00:00:02Z\"}\n")
+        turn1.push("{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-31T00:00:03Z\"}\n")
+        std.sys.write_text(agy_path, turn1)?
+
+        let cfg = aglog.discover.SourceConfig {
+            agy_dir: .Some("/h/.gemini/antigravity-cli/brain"),
+        }
+        provide { sql.sqlite.Memory } {
+            let _ = sync(cfg, .{})?
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let turn2 = "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:04Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"step 2\"}}]}\n"
+            turn2.push("{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"2026-12-31T00:00:05Z\"}\n")
+            append_file_text(agy_path, turn2)?
+            let _ = sync(cfg, .{})?
+
+            let snaps = aglog.db.dump_tool_calls()?
+            assert snaps.len() == 2
+            assert snaps[0].status == "ok" && snaps[0].exit_code == .Some(0)
+            assert snaps[1].status == "pending"
+
+            let inc_s = aglog.db.dump_sessions()?
+            let inc_m = aglog.db.dump_messages()?
+            let inc_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
+            let inc_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
+            let inc_err_fts = aglog.db.count_tool_error_fts("失敗")?
+            assert snapshot_matches_full_oracle(
+                cfg,
+                inc_s.view_of(),
+                inc_m.view_of(),
+                snaps.view_of(),
+                inc_jp,
+                inc_en,
+                inc_err_fts,
+            )
+        }
+    }
+}

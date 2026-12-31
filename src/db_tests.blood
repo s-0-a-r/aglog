@@ -181,6 +181,43 @@ test "V1 to V2 migration resets stale cursors and tool_errors_fts indexes only e
     }
 }
 
+test "tool_errors_fts preserves shared tokens across error updates and clears on ok" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        apply_session_update("s1", .Claude, "/p/s1.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        insert_tool_calls("s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "test", timestamp: "2026-12-31T00:00:01Z" },
+        ])?
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha beta コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("beta")? == 1
+        assert count_tool_error_fts("コンパイル失敗")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("beta")? == 0
+        assert count_tool_error_fts("gamma")? == 1
+        assert count_tool_error_fts("コンパイル失敗")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("gamma")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
+        ])?
+        assert count_tool_error_fts("alpha")? == 0
+        assert count_tool_error_fts("gamma")? == 0
+        assert count_tool_error_fts("コンパイル失敗")? == 0
+    }
+}
+
 test "discover_files walks all four harnesses, ignores missing dirs, and honors env overrides" {
     provide { std.sys.MemFs, std.sys.Env.Test } {
         std.sys.Fs.make_dir_all("/h/.claude/projects/proj/sess-1/subagents")?

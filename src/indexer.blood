@@ -62,6 +62,11 @@ priv fn is_blank_line(bytes: [u8]) -> bool {
     true
 }
 
+priv enum ToolOp {
+    Call(aglog.domain.ParsedToolCall),
+    Result(aglog.domain.ParsedToolResult),
+}
+
 priv struct FileScanResult {
     session_id: str,
     committed_offset: u64,
@@ -71,8 +76,8 @@ priv struct FileScanResult {
     last_msg_key: str,
     merged_meta: aglog.domain.SessionPatch,
     msgs: Vec<aglog.domain.ParsedMessage>,
-    tool_calls: Vec<aglog.domain.ParsedToolCall>,
-    tool_results: Vec<aglog.domain.ParsedToolResult>,
+    tool_call_count: u64,
+    tool_ops: Vec<ToolOp>,
 }
 
 priv fn scan_source_file(
@@ -97,8 +102,8 @@ priv fn scan_source_file(
     }
     let merged_meta = aglog.domain.SessionPatch {}
     let msgs: Vec<aglog.domain.ParsedMessage> = []
-    let tool_calls: Vec<aglog.domain.ParsedToolCall> = []
-    let tool_results: Vec<aglog.domain.ParsedToolResult> = []
+    let tool_call_count: u64 = 0
+    let tool_ops: Vec<ToolOp> = []
 
     loop {
         let status = reader.next_line(mut buf)?
@@ -131,10 +136,11 @@ priv fn scan_source_file(
                             msgs.push(move m)
                         }
                         for tc in move tcs {
-                            tool_calls.push(move tc)
+                            tool_call_count += 1
+                            tool_ops.push(.Call(move tc))
                         }
                         for tr in move trs {
-                            tool_results.push(move tr)
+                            tool_ops.push(.Result(move tr))
                         }
                     }
                 }
@@ -170,13 +176,13 @@ priv fn scan_source_file(
         session_id: final_sid,
         committed_offset,
         next_seq: initial_seq + msgs.len(),
-        next_tool_seq: initial_tool_seq + tool_calls.len(),
+        next_tool_seq: initial_tool_seq + tool_call_count,
         last_model,
         last_msg_key: claude_state.last_assistant_msg_id,
         merged_meta,
         msgs,
-        tool_calls,
-        tool_results,
+        tool_call_count,
+        tool_ops,
     }
 }
 
@@ -276,8 +282,7 @@ pub fn sync(
             scan.session_id.clone()
         }
         let added = scan.msgs.len()
-        let added_tools = scan.tool_calls.len()
-        let has_tool_results = !scan.tool_results.is_empty()
+        let added_tools = scan.tool_call_count
         let start_seq = init_seq
         let start_tool_seq = init_tool_seq
         let state = aglog.domain.FileState {
@@ -304,11 +309,34 @@ pub fn sync(
                 if added > 0 {
                     aglog.db.insert_messages(final_sid, start_seq, scan.msgs.view_of())?
                 }
-                if added_tools > 0 {
-                    aglog.db.insert_tool_calls(final_sid, start_tool_seq, scan.tool_calls.view_of())?
+                let cur_tool_seq = start_tool_seq
+                let pending_calls: Vec<aglog.domain.ParsedToolCall> = []
+                let pending_results: Vec<aglog.domain.ParsedToolResult> = []
+                for op in move scan.tool_ops {
+                    match move op {
+                        .Call(tc) => {
+                            if !pending_results.is_empty() {
+                                aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
+                                pending_results.clear()
+                            }
+                            pending_calls.push(move tc)
+                        }
+                        .Result(tr) => {
+                            if !pending_calls.is_empty() {
+                                let n = pending_calls.len()
+                                aglog.db.insert_tool_calls(final_sid, cur_tool_seq, pending_calls.view_of())?
+                                cur_tool_seq += n
+                                pending_calls.clear()
+                            }
+                            pending_results.push(move tr)
+                        }
+                    }
                 }
-                if has_tool_results {
-                    aglog.db.apply_tool_results(final_sid, scan.tool_results.view_of())?
+                if !pending_calls.is_empty() {
+                    aglog.db.insert_tool_calls(final_sid, cur_tool_seq, pending_calls.view_of())?
+                }
+                if !pending_results.is_empty() {
+                    aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
                 }
                 aglog.db.upsert_file_state(state)?
             }
