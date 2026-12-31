@@ -166,6 +166,21 @@ priv fn extract_agy_tool_calls(root: std.json.Cursor, ts: str) -> Vec<aglog.doma
     calls
 }
 
+priv fn raw_has_non_ws(raw: [u8]) -> bool {
+    let i: u64 = 0
+    while i < raw.len {
+        let b = raw[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1
+        } else if b == 92u8 && i + 1 < raw.len && (raw[i + 1] == 110u8 || raw[i + 1] == 114u8 || raw[i + 1] == 116u8) {
+            i += 2
+        } else {
+            return true
+        }
+    }
+    false
+}
+
 /// Parse one Antigravity CLI or T3 Code Antigravity transcript JSONL line.
 pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.json.Bad } {
     let kind = classify(line)?
@@ -277,11 +292,14 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
                         is_err_status = true
                     }
                 } else if f.key_eq("error") && f.value.kind()? is .Str {
-                    if f.value.as_str_raw()?.len > 0 {
+                    if raw_has_non_ws(f.value.as_str_raw()?) {
                         has_error = true
                     }
                 } else if f.key_eq("exit_code") && f.value.kind()? is .Number {
-                    exit_code = .Some(f.value.as_i64()?)
+                    match try f.value.as_i64() {
+                        .Ok(n) => exit_code = .Some(n),
+                        .Err(_) => (),
+                    }
                 }
             }
             let nonzero_exit = match exit_code {
@@ -291,18 +309,28 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
             if !saw_status && !has_error && !nonzero_exit {
                 return .Skip
             }
+            let err_trimmed = if has_error {
+                (root.opt_str("error")? ?? "").trim()
+            } else {
+                ""
+            }
+            if !saw_status && err_trimmed.is_empty() && !nonzero_exit {
+                return .Skip
+            }
             let sid = conversation_id_from_path(path)
             let ts = root.opt_str("created_at")? ?? ""
             let meta = aglog.domain.SessionPatch {
                 session_id: .Some(sid),
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            let (status, err_excerpt): (aglog.domain.ToolStatus, str) = if is_err_status || has_error || nonzero_exit {
-                let raw_err = if has_error { root.opt_str("error")? ?? "" } else { "" }
-                let ex = if !raw_err.trim().is_empty() {
-                    aglog.normalize.truncate_chars(raw_err.trim(), 497)
-                } else if exit_code is .Some(ec) {
-                    "exit code $ec"
+            let (status, err_excerpt): (aglog.domain.ToolStatus, str) = if is_err_status || nonzero_exit || !err_trimmed.is_empty() {
+                let ex = if !err_trimmed.is_empty() {
+                    aglog.normalize.truncate_chars(err_trimmed, 497)
+                } else if nonzero_exit {
+                    match exit_code {
+                        .Some(ec) => "exit code $ec",
+                        .None => "tool error",
+                    }
                 } else {
                     "tool error"
                 }

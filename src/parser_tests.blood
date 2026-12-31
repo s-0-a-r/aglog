@@ -42,10 +42,23 @@ test "codex skip paths allocate zero heap bytes" {
     assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"huge stdout\\\"}}")
     assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"huge \\\\\\\"quoted\\\\\\\" \\\\\\\\ stdout\\\"}}")
     assert budget_codex_fast_exit_zero(b"Script completed\\nWall time 0.1 seconds\\nOutput:\\n\\n{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}}")
+    assert budget_codex_fast_exit_zero(b"Script completed\\r\\nWall time 0.1 seconds\\r\\nOutput:\\r\\n{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\"}")
+    assert !budget_codex_fast_exit_zero(b"Script completed\\r\\nOutput:\\r\\n{\\\"exit_code\\\":1,\\\"output\\\":\\\"boom\\\"}\\nOutput:\\n{\\\"exit_code\\\":0}")
+    assert budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"\\\\u001b[32mok\\\\u001b[0m\\\"}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0,\\\"output\\\":\\\"\\u001b[32mok\\u001b[0m\\\"}}")
     assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":1,\\\"output\\\":\\\"{\\\\\\\"exit_code\\\\\\\":0,}\\\"}}")
     assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"isError\\\":true}")
     assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\",\\\"isError\\\":true}")
     assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"ok\\\",\\\"status\\\":\\\"error\\\"}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"line1\\nExit code: 1\\\"}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"Exit code: 1\\\\a\\\"}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"output\\\":\\\"Exit code: 1\\\\u\\\"}")
+    assert !budget_codex_fast_exit_zero(b"Script completed Exit code: 1\\\\nOutput:\\n{\\\"exit_code\\\":0}")
+    assert !budget_codex_fast_exit_zero(b"Script completed\\u000aOutput:\\nExit code: 1\\nOutput:\\n{\\\"exit_code\\\":0}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"exit_code\\\":0,\\\"n\\\":01}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"ok\\\",\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":{\\\"exit_code\\\":0}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"status\\\":\\\"fulfilled\\\",\\\"value\\\":null,\\\"value\\\":{\\\"exit_code\\\":0}}")
+    assert !budget_codex_fast_exit_zero(b"{\\\"a\\\":\\\"\\\\uD800 Exit code: 1\\\",\\\"exit_code\\\":0}")
     assert !budget_codex_fast_exit_zero(b"Exit code: 1\\n{\\\"exit_code\\\":0}")
     assert !budget_codex_fast_exit_zero(b"[{\\\"exit_code\\\":0}]")
     assert !budget_codex_fast_exit_zero(b"{\\\"head\\\":\\\"x\\\",\\\"result\\\":{\\\"exit_code\\\":0}}")
@@ -58,6 +71,7 @@ test "codex skip paths allocate zero heap bytes" {
 test "agy skip paths allocate zero heap bytes" {
     let p = "/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
     assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"huge tool stdout blob\"}", p)?
+    assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"error\":\"   \",\"content\":\"non-tool\"}", p)?
     assert budget_agy_skip(b"{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"later message\"}", p)?
 }
 
@@ -356,6 +370,134 @@ test "all three parsers extract tool calls, categories, statuses, and bounded er
     let .Record { tool_results: cx_arr_rs, .. } = ev_co_arr_json else { assert false; return }
     assert cx_arr_rs.len() == 1 && cx_arr_rs[0].status == .Ok && cx_arr_rs[0].exit_code is .None
 
+    let ev_co_hdr_json_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:16Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c14\",\"output\":\"Exit code: 1\\nWall time: 0.2 seconds\\nOutput:\\n{\\\"message\\\":\\\"Not Found\\\"}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_hje_rs, .. } = ev_co_hdr_json_err else { assert false; return }
+    assert cx_hje_rs.len() == 1 && cx_hje_rs[0].status == .Error && cx_hje_rs[0].exit_code == .Some(1) && cx_hje_rs[0].error_excerpt == "{\"message\":\"Not Found\"}"
+
+    let ev_co_hdr_json_ok = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:17Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c15\",\"output\":\"Exit code: 0\\nWall time: 0.1 seconds\\nOutput:\\n{\\\"status\\\":\\\"error\\\"}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_hjo_rs, .. } = ev_co_hdr_json_ok else { assert false; return }
+    assert cx_hjo_rs.len() == 1 && cx_hjo_rs[0].status == .Ok && cx_hjo_rs[0].exit_code == .Some(0) && cx_hjo_rs[0].error_excerpt.is_empty()
+
+    let ev_co_hdr_empty = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:18Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c16\",\"output\":\"Exit code: 1\\nWall time: 0.2 seconds\\nOutput:\\n\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_he_rs, .. } = ev_co_hdr_empty else { assert false; return }
+    assert cx_he_rs.len() == 1 && cx_he_rs[0].status == .Error && cx_he_rs[0].exit_code == .Some(1) && cx_he_rs[0].error_excerpt == "exit code 1"
+
+    let ev_co_meta_ec = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:19Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c17\",\"output\":\"{\\\"output\\\":\\\"patch failed\\\",\\\"metadata\\\":{\\\"exit_code\\\":1,\\\"duration_seconds\\\":0.1}}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_me_rs, .. } = ev_co_meta_ec else { assert false; return }
+    assert cx_me_rs.len() == 1 && cx_me_rs[0].status == .Error && cx_me_rs[0].exit_code == .Some(1) && cx_me_rs[0].error_excerpt == "patch failed"
+
+    let ev_co_rej_obj = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:20Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c18\",\"output\":\"{\\\"status\\\":\\\"rejected\\\",\\\"reason\\\":{\\\"message\\\":\\\"ENOENT\\\"}}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_ro_rs, .. } = ev_co_rej_obj else { assert false; return }
+    assert cx_ro_rs.len() == 1 && cx_ro_rs[0].status == .Error && !cx_ro_rs[0].error_excerpt.is_empty()
+
+    let ev_co_err_obj = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:21Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c19\",\"output\":\"{\\\"status\\\":\\\"error\\\",\\\"error\\\":{\\\"code\\\":500}}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_eo_rs, .. } = ev_co_err_obj else { assert false; return }
+    assert cx_eo_rs.len() == 1 && cx_eo_rs[0].status == .Error && !cx_eo_rs[0].error_excerpt.is_empty()
+
+    let ev_co_empty_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:22Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c20\",\"output\":\"{\\\"exit_code\\\":1,\\\"error\\\":\\\"\\\",\\\"output\\\":\\\"build failed\\\"}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_ee_rs, .. } = ev_co_empty_err else { assert false; return }
+    assert cx_ee_rs.len() == 1 && cx_ee_rs[0].status == .Error && cx_ee_rs[0].exit_code == .Some(1) && cx_ee_rs[0].error_excerpt == "build failed"
+
+    let ev_co_arr_hdr_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:23Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c21\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nExit code: 1\\nOutput:\\n\"},{\"type\":\"input_text\",\"text\":\"command failed\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_ahe_rs, .. } = ev_co_arr_hdr_err else { assert false; return }
+    assert cx_ahe_rs.len() == 1 && cx_ahe_rs[0].status == .Error && cx_ahe_rs[0].exit_code == .Some(1) && cx_ahe_rs[0].error_excerpt == "command failed"
+
+    let ev_co_arr_u20 = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:25Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c23\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nExit code:\\u00201\\nOutput:\\n\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_u20_rs, .. } = ev_co_arr_u20 else { assert false; return }
+    assert cx_u20_rs.len() == 1 && cx_u20_rs[0].status == .Error && cx_u20_rs[0].exit_code == .Some(1)
+
+    let ev_co_arr_dbl = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:26Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c24\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\nOutput:\\n{\\\"exit_code\\\":1,\\\"output\\\":\\\"boom\\\"}\\nOutput:\\n\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_dbl_rs, .. } = ev_co_arr_dbl else { assert false; return }
+    assert cx_dbl_rs.len() == 1 && cx_dbl_rs[0].status == .Error && cx_dbl_rs[0].exit_code == .Some(1) && cx_dbl_rs[0].error_excerpt == "boom"
+
+    let ev_co_crlf = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:27Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c25\",\"output\":\"Script completed\\r\\nWall time 0.1 seconds\\r\\nOutput:\\r\\n{\\\"exit_code\\\":1,\\\"output\\\":\\\"crlf boom\\\"}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_crlf_rs, .. } = ev_co_crlf else { assert false; return }
+    assert cx_crlf_rs.len() == 1 && cx_crlf_rs[0].status == .Error && cx_crlf_rs[0].exit_code == .Some(1) && cx_crlf_rs[0].error_excerpt == "crlf boom"
+
+    let ev_co_zero_err = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:28Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c26\",\"output\":\"{\\\"exit_code\\\":0,\\\"isError\\\":true}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_ze_rs, .. } = ev_co_zero_err else { assert false; return }
+    assert cx_ze_rs.len() == 1 && cx_ze_rs[0].status == .Error && cx_ze_rs[0].exit_code == .Some(0) && cx_ze_rs[0].error_excerpt != "exit code 0" && !cx_ze_rs[0].error_excerpt.is_empty()
+
+    let ev_co_trail = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:29Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c27\",\"output\":\"{\\\"event\\\":\\\"start\\\"}\\nExit code: 1\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_tr_rs, .. } = ev_co_trail else { assert false; return }
+    assert cx_tr_rs.len() == 1 && cx_tr_rs[0].status == .Error && cx_tr_rs[0].exit_code == .Some(1)
+
+    let ev_co_crlf_arr = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:30Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c28\",\"output\":[{\"type\":\"input_text\",\"text\":\"Script completed\\r\\nOutput:\\r\\n{\\\"exit_code\\\":1,\\\"output\\\":\\\"boom\\\"}\\nOutput:\\n\"}]}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_ca_rs, .. } = ev_co_crlf_arr else { assert false; return }
+    assert cx_ca_rs.len() == 1 && cx_ca_rs[0].status == .Error && cx_ca_rs[0].exit_code == .Some(1) && cx_ca_rs[0].error_excerpt == "boom"
+
+    let ev_co_crlf_str = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:31Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c29\",\"output\":\"Script completed\\r\\nOutput:\\r\\n{\\\"exit_code\\\":1,\\\"output\\\":\\\"boom\\\"}\\nOutput:\\n{\\\"exit_code\\\":0}\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_cs_rs, .. } = ev_co_crlf_str else { assert false; return }
+    assert cx_cs_rs.len() == 1 && cx_cs_rs[0].status == .Error && cx_cs_rs[0].exit_code == .Some(1) && cx_cs_rs[0].error_excerpt == "boom"
+
+    let ev_co_na_ec = aglog.parser.codex.parse_line(
+        b"{\"timestamp\":\"2026-12-31T00:00:24Z\",\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c22\",\"output\":\"Exit code: N/A\\nProcess exited with code 1\\nOutput:\\nboom\"}}",
+        cx_path,
+        mut cx_state,
+    )?
+    let .Record { tool_results: cx_na_rs, .. } = ev_co_na_ec else { assert false; return }
+    assert cx_na_rs.len() == 1 && cx_na_rs[0].status == .Error && cx_na_rs[0].exit_code == .Some(1)
+
     let agy_path = "/u/.gemini/antigravity-cli/brain/c9/.system_generated/logs/transcript.jsonl"
     let ev_pr = aglog.parser.agy.parse_line(
         b"{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:01Z\",\"model\":\"gemini-neon\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"/a/b.blood\"}}]}",
@@ -384,6 +526,27 @@ test "all three parsers extract tool calls, categories, statuses, and bounded er
     )?
     let .Record { tool_results: ge_rs, .. } = ev_ge else { assert false; return }
     assert ge_rs.len() == 1 && ge_rs[0].status == .Error && ge_rs[0].exit_code == .Some(1) && ge_rs[0].error_excerpt == "file missing"
+
+    let ev_gd_ws_err = aglog.parser.agy.parse_line(
+        b"{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"error\":\"   \",\"created_at\":\"2026-12-31T00:00:05Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: gd_ws_rs, .. } = ev_gd_ws_err else { assert false; return }
+    assert gd_ws_rs.len() == 1 && gd_ws_rs[0].status == .Ok && gd_ws_rs[0].exit_code == .Some(0) && gd_ws_rs[0].error_excerpt.is_empty()
+
+    let ev_ge_zero = aglog.parser.agy.parse_line(
+        b"{\"step_index\":6,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"exit_code\":0,\"error\":\"\",\"created_at\":\"2026-12-31T00:00:06Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: ge_zero_rs, .. } = ev_ge_zero else { assert false; return }
+    assert ge_zero_rs.len() == 1 && ge_zero_rs[0].status == .Error && ge_zero_rs[0].exit_code == .Some(0) && ge_zero_rs[0].error_excerpt == "tool error"
+
+    let ev_ge_float = aglog.parser.agy.parse_line(
+        b"{\"step_index\":7,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"ERROR\",\"exit_code\":1.0,\"error\":\"boom\",\"created_at\":\"2026-12-31T00:00:07Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: ge_fl_rs, .. } = ev_ge_float else { assert false; return }
+    assert ge_fl_rs.len() == 1 && ge_fl_rs[0].status == .Error && ge_fl_rs[0].exit_code is .None && ge_fl_rs[0].error_excerpt == "boom"
 
     assert aglog.domain.classify_tool_category("mcp__slack__read") == .Mcp
     assert aglog.domain.classify_tool_category("edit_file") == .FileWrite

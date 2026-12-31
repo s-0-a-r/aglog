@@ -215,6 +215,15 @@ test "tool_errors_fts preserves shared tokens across error updates and clears on
         assert count_tool_error_fts("alpha")? == 0
         assert count_tool_error_fts("gamma")? == 0
         assert count_tool_error_fts("コンパイル失敗")? == 0
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(2), error_excerpt: "clear check 失敗" },
+        ])?
+        assert count_tool_error_fts("clear")? == 1
+        clear_all()?
+        assert dump_tool_calls()?.is_empty()
+        assert count_tool_error_fts("clear")? == 0
+        assert count_tool_error_fts("失敗")? == 0
     }
 }
 
