@@ -721,6 +721,15 @@ pub fn format_show(res: ShowResult) -> str {
     out
 }
 
+priv fn format_table(rows: Vec<Vec<str>>) -> str {
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows {
+        std.text.push_row(mut out, row, widths)
+    }
+    out
+}
+
 /// Format aggregated statistics as an aligned plain-text table.
 pub fn format_stats(res: StatsResult) -> str {
     let rows: Vec<Vec<str>> = [
@@ -749,11 +758,5 @@ pub fn format_stats(res: StatsResult) -> str {
         "${t.output_tokens}",
         "${t.total_tokens}",
     ])
-    let widths = std.text.column_widths(rows)
-    let out = ""
-    for row in rows {
-        std.text.push_row(mut out, row, widths)
-        out.push("\n")
-    }
-    out
+    format_table(rows)
 }

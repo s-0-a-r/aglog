@@ -194,6 +194,16 @@ test "stats groups by day, harness, model, and project with date range and subag
         let txt = format_stats(by_h)
         assert txt.contains("harness")
         assert txt.contains("TOTAL")
+        assert !txt.contains("\n\n")
+        assert txt.ends_with("\n")
+        let nl_count: u64 = 0
+        let bs: [u8] = txt
+        for b in bs {
+            if b == 10u8 {
+                nl_count += 1
+            }
+        }
+        assert nl_count == 4
     }
 }
 
