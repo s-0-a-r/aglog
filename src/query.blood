@@ -835,6 +835,150 @@ pub fn tools(filter: ToolsFilter) -> ToolsResult needs { sql.Db, std.sys.Clock }
     }
 }
 
+/// Filter parameters for `errors`.
+@derive(Eq, Show)
+pub struct ErrorsFilter {
+    pub query: Option<str> = .None,
+    pub harness: Option<aglog.domain.Harness> = .None,
+    pub tool: Option<str> = .None,
+    pub category: Option<aglog.domain.ToolCategory> = .None,
+    pub project: Option<str> = .None,
+    pub dates: DateRange = DateRange {},
+    pub include_subagents: bool = false,
+    pub limit: SearchLimit = 20,
+}
+
+@derive(sql.Row)
+priv struct ErrorRow {
+    tool_call_id: i64,
+    session_id: str,
+    call_seq: i64,
+    call_id: str,
+    harness: str,
+    tool_name: str,
+    tool_category: str,
+    arg_summary: str,
+    exit_code: Option<i64>,
+    error_excerpt: str,
+    timestamp: str,
+    cwd: str,
+    is_subagent: i64,
+}
+
+/// One matching tool error returned by `errors`.
+@derive(std.Json, Eq, Show)
+pub struct ErrorHit {
+    pub tool_call_id: i64,
+    pub session_id: str,
+    pub call_seq: i64,
+    pub call_id: str,
+    pub harness: str,
+    pub tool_name: str,
+    pub tool_category: str,
+    pub arg_summary: str,
+    pub exit_code: Option<i64>,
+    pub error_excerpt: str,
+    pub timestamp: str,
+    pub cwd: str,
+    pub is_subagent: bool,
+}
+
+/// Output payload for `aglog errors`.
+@derive(std.Json, Eq, Show)
+pub struct ErrorsResult {
+    pub query: str,
+    pub count: u64,
+    pub elapsed_ms: u64,
+    pub hits: Vec<ErrorHit>,
+}
+
+/// Search tool errors via `tool_errors_fts` and metadata filters.
+pub fn errors(filter: ErrorsFilter) -> ErrorsResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let timer = std.time.Timer.start()
+    let raw_query = match filter.query {
+        .Some(q) => q.trim(),
+        .None => "",
+    }
+    let ts_expr = "COALESCE(NULLIF(t.timestamp, ''), NULLIF(s.updated_at, ''), s.started_at)"
+    let query_sql = ""
+    let params: Vec<sql.Val> = []
+    if !raw_query.is_empty() {
+        let .Some(fts_query) = aglog.normalize.build_fts_query(raw_query) else {
+            return ErrorsResult {
+                query: raw_query,
+                count: 0,
+                elapsed_ms: timer.elapsed_ms(),
+                hits: [],
+            }
+        }
+        query_sql = "SELECT t.id AS tool_call_id, t.session_id, t.call_seq, t.call_id, s.harness, t.tool_name, t.tool_category, t.arg_summary, t.exit_code, t.error_excerpt, $ts_expr AS timestamp, s.cwd, CASE WHEN s.is_subagent != 0 OR t.is_sidechain != 0 THEN 1 ELSE 0 END AS is_subagent FROM tool_calls t JOIN tool_errors_fts f ON t.id = f.rowid JOIN sessions s ON s.id = t.session_id WHERE tool_errors_fts MATCH ? AND t.status = 'error'"
+        params.push(sql.text(fts_query))
+    } else {
+        query_sql = "SELECT t.id AS tool_call_id, t.session_id, t.call_seq, t.call_id, s.harness, t.tool_name, t.tool_category, t.arg_summary, t.exit_code, t.error_excerpt, $ts_expr AS timestamp, s.cwd, CASE WHEN s.is_subagent != 0 OR t.is_sidechain != 0 THEN 1 ELSE 0 END AS is_subagent FROM tool_calls t JOIN sessions s ON s.id = t.session_id WHERE t.status = 'error'"
+    }
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0 AND t.is_sidechain = 0")
+    }
+    if filter.harness is .Some(h) {
+        query_sql.push(" AND s.harness = ?")
+        params.push(sql.text(h.as_str()))
+    }
+    if filter.tool is .Some(tool_sub) {
+        if !tool_sub.is_empty() {
+            query_sql.push(" AND instr(lower(t.tool_name), lower(?)) > 0")
+            params.push(sql.text(tool_sub))
+        }
+    }
+    if filter.category is .Some(c) {
+        query_sql.push(" AND t.tool_category = ?")
+        params.push(sql.text(c.as_str()))
+    }
+    if filter.project is .Some(proj) {
+        if !proj.is_empty() {
+            query_sql.push(" AND instr(lower(s.cwd), lower(?)) > 0")
+            params.push(sql.text(proj))
+        }
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND $ts_expr >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND $ts_expr != '' AND $ts_expr < ?")
+        params.push(sql.text(until_ex))
+    }
+    let lim: u64 = filter.limit
+    query_sql.push(" ORDER BY $ts_expr DESC, t.id DESC LIMIT ?")
+    params.push(sql.int(lim.to_i64()))
+
+    let rows = sql.query_as<ErrorRow>(query_sql, params.view_of())?
+    let hits: Vec<ErrorHit> = []
+    for r in move rows {
+        hits.push(ErrorHit {
+            tool_call_id: r.tool_call_id,
+            session_id: r.session_id,
+            call_seq: r.call_seq,
+            call_id: r.call_id,
+            harness: r.harness,
+            tool_name: r.tool_name,
+            tool_category: r.tool_category,
+            arg_summary: r.arg_summary,
+            exit_code: r.exit_code,
+            error_excerpt: r.error_excerpt,
+            timestamp: r.timestamp,
+            cwd: r.cwd,
+            is_subagent: r.is_subagent != 0,
+        })
+    }
+    let count = hits.len()
+    ErrorsResult {
+        query: raw_query,
+        count,
+        elapsed_ms: timer.elapsed_ms(),
+        hits,
+    }
+}
+
 /// Sum token counters using saturating arithmetic.
 pub fn total_tokens(inp: i64, cr: i64, cw: i64, outp: i64) -> i64 {
     inp.saturating_add(cr).saturating_add(cw).saturating_add(outp)
@@ -1170,5 +1314,36 @@ pub fn format_tools(res: ToolsResult) -> str {
     if res.total_buckets > res.buckets.len() {
         out.push("showing ${res.buckets.len()} of ${res.total_buckets} groups\n")
     }
+    out
+}
+
+/// Format tool error hits for terminal output.
+pub fn format_errors(res: ErrorsResult) -> str {
+    if res.hits.is_empty() {
+        return "No tool errors found.\n"
+    }
+    let out = ""
+    for hit in res.hits {
+        let ts = if hit.timestamp.is_empty() { "-" } else { hit.timestamp }
+        let exit_part = match hit.exit_code {
+            .Some(ec) => " exit=$ec",
+            .None => "",
+        }
+        let sub_tag = if hit.is_subagent { " [subagent]" } else { "" }
+        out.push("${hit.harness} | $ts | ${hit.session_id} #${hit.call_seq} | ${hit.tool_name} (${hit.tool_category})$exit_part$sub_tag\n")
+        if !hit.arg_summary.is_empty() {
+            out.push("  arg: ${hit.arg_summary}\n")
+        }
+        if !hit.cwd.is_empty() {
+            out.push("  cwd: ${hit.cwd}\n")
+        }
+        let err_line = if hit.error_excerpt.is_empty() {
+            "(no error excerpt)"
+        } else {
+            aglog.normalize.single_line_snippet(hit.error_excerpt, 200)
+        }
+        out.push("  err: $err_line\n")
+    }
+    out.push("${res.count} errors (${res.elapsed_ms} ms)\n")
     out
 }

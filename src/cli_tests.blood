@@ -202,6 +202,24 @@ test "cli parses search, show, and stats flags and rejects invalid option values
     assert tl.no_sync
     assert tl.json
 
+    let p_errors = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["errors", "失敗", "--harness", "claude", "--tool", "bash", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--limit", "5", "--no-sync", "--json"],
+    )?
+    let .Errors(er) = p_errors else { assert false; return }
+    assert er.query == .Some("失敗")
+    assert er.harness == .Some("claude")
+    assert er.tool == .Some("bash")
+    assert er.category == .Some("shell")
+    assert er.project == .Some("aglog")
+    assert er.since == .Some("2026-12-01")
+    assert er.until == .Some("2026-12-31")
+    assert er.include_subagents
+    assert er.limit == .Some(5)
+    assert er.no_sync
+    assert er.json
+
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
         assert run_cli(["search", "--harness", "unknown"]) == 2
         assert run_cli(["search", "--since", "bad-date"]) == 2
@@ -212,6 +230,10 @@ test "cli parses search, show, and stats flags and rejects invalid option values
         assert run_cli(["tools", "--category", "invalid"]) == 2
         assert run_cli(["tools", "--sort", "invalid"]) == 2
         assert run_cli(["tools", "--limit", "0"]) == 2
+        assert run_cli(["errors", "--harness", "unknown"]) == 2
+        assert run_cli(["errors", "--category", "invalid"]) == 2
+        assert run_cli(["errors", "--since", "bad-date"]) == 2
+        assert run_cli(["errors", "--limit", "0"]) == 2
     }
 }
 
@@ -327,6 +349,16 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert tr.totals.errors == 1
             assert tr.buckets.len() == 1
             assert tr.buckets[0].key == "Bash"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["errors", "失敗", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let er = std.json.decode<aglog.query.ErrorsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert er.count == 1
+            assert er.hits[0].tool_name == "Bash"
+            assert er.hits[0].error_excerpt == "失敗 permission denied"
         }
     }
 }

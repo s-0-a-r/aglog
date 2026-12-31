@@ -355,3 +355,46 @@ test "tools aggregates all groupings, sorts deterministically, filters, and form
         assert format_tools(empty_res) == "No tool calls found.\n"
     }
 }
+
+test "errors searches Japanese and English excerpts, filters metadata, and formats empty excerpts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let all = errors(.{})?
+        assert all.count == 2
+        assert all.hits[0].session_id == "codex-beta-1"
+        assert all.hits[1].session_id == "claude-alpha-1"
+
+        let with_sub = errors(.{ include_subagents: true })?
+        assert with_sub.count == 4
+        let sub_txt = format_errors(with_sub)
+        assert sub_txt.contains("[subagent]")
+        assert sub_txt.contains("(no error excerpt)")
+        assert sub_txt.contains("exit=1")
+        assert sub_txt.contains("4 errors (")
+
+        let jp = errors(.{ query: .Some("コンパイル失敗") })?
+        assert jp.count == 1
+        assert jp.hits[0].tool_name == "Read"
+
+        let en = errors(.{ query: .Some("time") })?
+        assert en.count == 1
+        assert en.hits[0].tool_name == "mcp__repo__query"
+
+        let punct = errors(.{ query: .Some("... !!!") })?
+        assert punct.count == 0
+        assert format_errors(punct) == "No tool errors found.\n"
+
+        let by_tool = errors(.{ tool: .Some("REPO"), category: .Some(.Mcp), harness: .Some(.Codex) })?
+        assert by_tool.count == 1
+
+        let by_proj = errors(.{ project: .Some("OTHER"), include_subagents: true })?
+        assert by_proj.count == 1
+        assert by_proj.hits[0].session_id == "claude-alpha-2"
+
+        let .Ok(dr) = parse_date_range(.Some("2026-12-28"), .Some("2026-12-28")) else { assert false; return }
+        let by_date = errors(.{ dates: dr, limit: 1 })?
+        assert by_date.count == 1
+        assert by_date.hits[0].session_id == "claude-alpha-1"
+    }
+}

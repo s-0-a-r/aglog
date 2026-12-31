@@ -1,4 +1,4 @@
-/// CLI entrypoint for `aglog` (`index`, `search`, `show`, `stats`, `tui`).
+/// CLI entrypoint for `aglog` (`index`, `search`, `show`, `stats`, `tools`, `errors`, `tui`).
 namespace aglog
 
 @derive(cli.Command)
@@ -180,6 +180,44 @@ pub struct ToolsArgs {
 }
 
 @derive(cli.Command)
+pub struct ErrorsArgs {
+    @cli.Command(positional: true, help: "Full-text search query over error excerpts")
+    query: Option<str>,
+    @cli.Command(help: "Filter by harness (claude|codex|agy|agy-t3)")
+    harness: Option<str>,
+    @cli.Command(help: "Filter by raw tool name substring")
+    tool: Option<str>,
+    @cli.Command(help: "Filter by tool category (shell|file_read|file_write|search|mcp|agent|other)")
+    category: Option<str>,
+    @cli.Command(help: "Filter by project cwd substring")
+    project: Option<str>,
+    @cli.Command(help: "Include errors on or after YYYY-MM-DD")
+    since: Option<str>,
+    @cli.Command(help: "Include errors on or before YYYY-MM-DD")
+    until: Option<str>,
+    @cli.Command(long: "include-subagents", help: "Include subagent and sidechain tool errors")
+    include_subagents: bool,
+    @cli.Command(help: "Maximum number of matching errors (default 20)")
+    limit: Option<u64>,
+    @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before querying")
+    no_sync: bool,
+    @cli.Command(help: "Print errors as JSON")
+    json: bool,
+    @cli.Command(long: "db-path", help: "Override SQLite index file path")
+    db_path: Option<str>,
+    @cli.Command(long: "claude-dir", help: "Override Claude Code projects directory")
+    claude_dir: Option<str>,
+    @cli.Command(long: "codex-dir", help: "Override Codex sessions directory")
+    codex_dir: Option<str>,
+    @cli.Command(long: "codex-index", help: "Override Codex session_index.jsonl path")
+    codex_index: Option<str>,
+    @cli.Command(long: "agy-dir", help: "Override Antigravity CLI brain directory")
+    agy_dir: Option<str>,
+    @cli.Command(long: "agy-t3-dir", help: "Override T3 Code Antigravity providers directory")
+    agy_t3_dir: Option<str>,
+}
+
+@derive(cli.Command)
 @cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer, search CLI, and TUI")
 pub enum Cli {
     @cli.Command(help: "Incrementally index JSONL logs into SQLite")
@@ -192,6 +230,8 @@ pub enum Cli {
     Stats(StatsArgs),
     @cli.Command(help: "Aggregate tool-call counts and error rates")
     Tools(ToolsArgs),
+    @cli.Command(help: "Search indexed Japanese and English tool errors")
+    Errors(ErrorsArgs),
     @cli.Command(help: "Open the interactive 2-pane session browser")
     Tui(TuiArgs),
 }
@@ -585,6 +625,68 @@ priv fn run_tools(move args: ToolsArgs) -> u8 needs { std.sys.Fs, std.sys.Env, s
     }
 }
 
+priv fn run_errors(move args: ErrorsArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let harness = match parse_harness_opt(args.harness) {
+        .Ok(h) => h,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let category = match parse_category_opt(args.category) {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let dates = match aglog.query.parse_date_range(args.since, args.until) {
+        .Ok(d) => d,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("aglog: $msg")
+            return 2
+        }
+    }
+    let limit = match args.limit {
+        .None => aglog.query.SearchLimit(20),
+        .Some(0) => {
+            std.sys.Stdio.eprintln("aglog: --limit must be at least 1")
+            return 2
+        }
+        .Some(n) => aglog.query.clamp_limit(n),
+    }
+    let .Some(db_path) = resolve_ready_db_path(args.db_path) else {
+        return 1
+    }
+    let cfg = resolve_sources(move args.claude_dir, move args.codex_dir, move args.codex_index, move args.agy_dir, move args.agy_t3_dir)
+    let filter = aglog.query.ErrorsFilter {
+        query: args.query,
+        harness,
+        tool: args.tool,
+        category,
+        project: args.project,
+        dates,
+        include_subagents: args.include_subagents,
+        limit,
+    }
+    let res = try {
+        provide { sql.sqlite.Open(db_path, .{}) } {
+            prepare_db(cfg, args.no_sync)?
+            aglog.query.errors(filter)?
+        }
+    }
+    match res {
+        .Ok(er) => {
+            let text = if args.json { encode_json_line(er) } else { aglog.query.format_errors(er) }
+            emit_out(text)
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("aglog: errors failed: $e")
+            1
+        }
+    }
+}
+
 priv fn prepare_tui(move args: TuiArgs) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let harness = match parse_harness_opt(args.harness) {
         .Ok(h) => h,
@@ -647,6 +749,7 @@ pub fn run_cli_step(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.En
         .Ok(.Show(sh)) => .Done { code: run_show(move sh) },
         .Ok(.Stats(st)) => .Done { code: run_stats(move st) },
         .Ok(.Tools(tl)) => .Done { code: run_tools(move tl) },
+        .Ok(.Errors(er)) => .Done { code: run_errors(move er) },
         .Ok(.Tui(t)) => prepare_tui(move t),
         .Err(u) => .Done { code: cli.report(move u) },
     }
