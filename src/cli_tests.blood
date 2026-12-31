@@ -163,11 +163,12 @@ test "cli parses search, show, and stats flags and rejects invalid option values
     let p_show = cli.parse_versioned<Cli>(
         "aglog",
         "0.1.0",
-        ["show", "sess-1", "--max-chars", "120", "--include-subagents", "--no-sync", "--json"],
+        ["show", "sess-1", "--max-chars", "120", "--tools", "--include-subagents", "--no-sync", "--json"],
     )?
     let .Show(sh) = p_show else { assert false; return }
     assert sh.session_id == "sess-1"
     assert sh.max_chars == .Some(120)
+    assert sh.tools
     assert sh.include_subagents
     assert sh.no_sync
     assert sh.json
@@ -183,12 +184,56 @@ test "cli parses search, show, and stats flags and rejects invalid option values
     assert st.no_sync
     assert st.json
 
+    let p_tools = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["tools", "--by", "category", "--harness", "claude", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--sort", "rate", "--include-subagents", "--limit", "10", "--no-sync", "--json"],
+    )?
+    let .Tools(tl) = p_tools else { assert false; return }
+    assert tl.by == .Some("category")
+    assert tl.harness == .Some("claude")
+    assert tl.category == .Some("shell")
+    assert tl.project == .Some("aglog")
+    assert tl.since == .Some("2026-12-01")
+    assert tl.until == .Some("2026-12-31")
+    assert tl.sort == .Some("rate")
+    assert tl.include_subagents
+    assert tl.limit == .Some(10)
+    assert tl.no_sync
+    assert tl.json
+
+    let p_errors = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["errors", "失敗", "--harness", "claude", "--tool", "bash", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--limit", "5", "--no-sync", "--json"],
+    )?
+    let .Errors(er) = p_errors else { assert false; return }
+    assert er.query == .Some("失敗")
+    assert er.harness == .Some("claude")
+    assert er.tool == .Some("bash")
+    assert er.category == .Some("shell")
+    assert er.project == .Some("aglog")
+    assert er.since == .Some("2026-12-01")
+    assert er.until == .Some("2026-12-31")
+    assert er.include_subagents
+    assert er.limit == .Some(5)
+    assert er.no_sync
+    assert er.json
+
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
         assert run_cli(["search", "--harness", "unknown"]) == 2
         assert run_cli(["search", "--since", "bad-date"]) == 2
         assert run_cli(["search", "--limit", "0"]) == 2
         assert run_cli(["show", "sess-1", "--max-chars", "0"]) == 2
         assert run_cli(["stats", "--by", "invalid"]) == 2
+        assert run_cli(["tools", "--by", "invalid"]) == 2
+        assert run_cli(["tools", "--category", "invalid"]) == 2
+        assert run_cli(["tools", "--sort", "invalid"]) == 2
+        assert run_cli(["tools", "--limit", "0"]) == 2
+        assert run_cli(["errors", "--harness", "unknown"]) == 2
+        assert run_cli(["errors", "--category", "invalid"]) == 2
+        assert run_cli(["errors", "--since", "bad-date"]) == 2
+        assert run_cli(["errors", "--limit", "0"]) == 2
     }
 }
 
@@ -230,7 +275,7 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(
             fd,
-            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"追記語句テスト\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"追記語句テスト\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Bash\",\"input\":{\"command\":\"blood test\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n{\"type\":\"user\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:06Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"is_error\":true,\"content\":\"失敗 permission denied\"}]}}\n",
         )?
 
         provide { std.sys.Stdio.Capture } {
@@ -260,6 +305,18 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert sh.turns[0].content == "増分イン..."
             assert sh.subagents.len() == 1
             assert sh.subagents[0].id == "s1:agent:a1"
+            assert sh.tool_calls.is_empty()
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["show", "s1", "--tools", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sh = std.json.decode<aglog.query.ShowResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sh.tool_calls.len() == 1
+            assert sh.tool_calls[0].tool_name == "Bash"
+            assert sh.tool_calls[0].status == "error"
+            assert sh.tool_calls[0].error_excerpt == "失敗 permission denied"
         }
 
         provide { std.sys.Stdio.Capture } {
@@ -281,6 +338,69 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert st.totals.sessions == 2
             assert st.buckets.len() == 1
             assert st.buckets[0].key == "2026-12-30"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["tools", "--by", "tool", "--sort", "errors", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let tr = std.json.decode<aglog.query.ToolsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert tr.totals.calls == 1
+            assert tr.totals.errors == 1
+            assert tr.buckets.len() == 1
+            assert tr.buckets[0].key == "Bash"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["errors", "失敗", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let er = std.json.decode<aglog.query.ErrorsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert er.count == 1
+            assert er.hits[0].tool_name == "Bash"
+            assert er.hits[0].error_excerpt == "失敗 permission denied"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["show", "s1", "--tools", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("tool_calls (1):")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["tools", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("Bash")
+            assert out.contains("TOTAL")
+            assert !out.contains("\n\n")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["errors", "--no-sync"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let out = std.sys.Stdio.Capture.stdout_text()?
+            assert out.contains("失敗 permission denied")
+            assert out.contains("1 errors (")
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = [
+                "tools", "--json",
+                "--db-path", "/cache/aglog/m2-tools-autosync.db",
+                "--claude-dir", "/fx/claude",
+                "--codex-dir", "/fx/none",
+                "--codex-index", "/fx/none.jsonl",
+                "--agy-dir", "/fx/none",
+                "--agy-t3-dir", "/fx/none",
+            ]
+            assert run_cli(args) == 0
+            let tr = std.json.decode<aglog.query.ToolsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert tr.totals.calls == 1
         }
     }
 }

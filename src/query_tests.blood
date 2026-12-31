@@ -44,6 +44,36 @@ priv fn seed_sample_data() needs { sql.Db } fails { sql.Error } {
     aglog.db.insert_messages("codex-beta-1", 0, [
         aglog.domain.ParsedMessage { role: .User, content: "stats aggregation check", timestamp: "2026-12-30T15:00:00Z", model: "gpt-6.2-sol" },
     ])?
+
+    aglog.db.insert_tool_calls("claude-alpha-1", 0, [
+        aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "git status", timestamp: "2026-12-28T10:01:00Z" },
+        aglog.domain.ParsedToolCall { call_id: "tu2", tool_name: "Read", tool_category: .FileRead, arg_summary: "src/main.blood", timestamp: "2026-12-28T10:02:00Z" },
+        aglog.domain.ParsedToolCall { call_id: "tu3", tool_name: "Bash", tool_category: .Shell, arg_summary: "side cmd", timestamp: "2026-12-28T10:03:00Z", is_sidechain: true },
+    ])?
+    aglog.db.apply_tool_results("claude-alpha-1", [
+        aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
+        aglog.domain.ParsedToolResult { call_id: "tu2", status: .Error, exit_code: .Some(1), error_excerpt: "permission denied コンパイル失敗" },
+        aglog.domain.ParsedToolResult { call_id: "tu3", status: .Error, exit_code: .Some(2), error_excerpt: "sidechain boom" },
+    ])?
+
+    aglog.db.insert_tool_calls("claude-alpha-2", 0, [
+        aglog.domain.ParsedToolCall { call_id: "tu4", tool_name: "Grep", tool_category: .Search, arg_summary: "needle", timestamp: "2026-12-28T10:01:30Z", is_sidechain: true },
+    ])?
+    aglog.db.apply_tool_results("claude-alpha-2", [
+        aglog.domain.ParsedToolResult { call_id: "tu4", status: .Error },
+    ])?
+
+    aglog.db.insert_tool_calls("codex-beta-1", 0, [
+        aglog.domain.ParsedToolCall { call_id: "cx1", tool_name: "exec", tool_category: .Shell, arg_summary: "blood test", timestamp: "2026-12-30T15:01:00Z" },
+        aglog.domain.ParsedToolCall { call_id: "cx2", tool_name: "mcp__repo__query", tool_category: .Mcp, arg_summary: "lookup", timestamp: "2026-12-30T15:02:00Z" },
+        aglog.domain.ParsedToolCall { call_id: "cx3", tool_name: "exec", tool_category: .Shell, arg_summary: "sleep 10", timestamp: "2026-12-30T15:03:00Z" },
+        aglog.domain.ParsedToolCall { call_id: "cx4", tool_name: "edit_file", tool_category: .FileWrite, arg_summary: "src/query.blood", timestamp: "2026-12-30T15:04:00Z" },
+    ])?
+    aglog.db.apply_tool_results("codex-beta-1", [
+        aglog.domain.ParsedToolResult { call_id: "cx1", status: .Ok, exit_code: .Some(0) },
+        aglog.domain.ParsedToolResult { call_id: "cx2", status: .Error, exit_code: .Some(1), error_excerpt: "timeout connecting" },
+        aglog.domain.ParsedToolResult { call_id: "cx3", status: .Running },
+    ])?
 }
 
 test "parse_date_range validates format and inverted bounds" {
@@ -108,6 +138,12 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
         assert exact.session.id == "claude-alpha-1"
         assert exact.turns.len() == 2
         assert exact.subagents.is_empty()
+        assert exact.tool_calls.is_empty()
+
+        let with_tools = show(.{ session_id: "claude-alpha-1", include_tools: true })?
+        assert with_tools.tool_calls.len() == 2
+        assert with_tools.tool_calls[0].tool_name == "Bash" && with_tools.tool_calls[0].status == "ok"
+        assert with_tools.tool_calls[1].tool_name == "Read" && with_tools.tool_calls[1].status == "error"
 
         let prefix = show(.{ session_id: "codex-", max_chars: .Some(5) })?
         assert prefix.session.id == "codex-beta-1"
@@ -115,10 +151,12 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
         assert prefix.turns[0].truncated
         assert prefix.turns[0].content == "stats..."
 
-        let with_sub = show(.{ session_id: "claude-alpha-1", include_subagents: true })?
+        let with_sub = show(.{ session_id: "claude-alpha-1", include_tools: true, include_subagents: true })?
         assert with_sub.turns.len() == 3
         assert with_sub.subagents.len() == 1
         assert with_sub.subagents[0].id == "claude-alpha-2"
+        assert with_sub.tool_calls.len() == 3
+        assert with_sub.tool_calls[2].is_sidechain
 
         let amb = try {
             let _ = show(.{ session_id: "claude-alpha" })?
@@ -154,6 +192,10 @@ test "show resolves exact and prefix IDs, enforces ambiguity/missing errors, tru
         assert txt.contains("session: claude-alpha-1")
         assert txt.contains("subagents (1):")
         assert txt.contains("claude-alpha-2")
+        assert txt.contains("tool_calls (3):")
+        assert txt.contains("arg: src/main.blood")
+        assert txt.contains("err: permission denied コンパイル失敗")
+        assert txt.contains("[sidechain]")
     }
 }
 
@@ -194,6 +236,16 @@ test "stats groups by day, harness, model, and project with date range and subag
         let txt = format_stats(by_h)
         assert txt.contains("harness")
         assert txt.contains("TOTAL")
+        assert !txt.contains("\n\n")
+        assert txt.ends_with("\n")
+        let nl_count: u64 = 0
+        let bs: [u8] = txt
+        for b in bs {
+            if b == 10u8 {
+                nl_count += 1
+            }
+        }
+        assert nl_count == 4
     }
 }
 
@@ -239,5 +291,182 @@ test "list_sessions orders newest first and filters by harness, project, dates, 
         assert by_punct.is_empty()
 
         assert total_tokens(100, 40, 10, 50) == 200
+    }
+}
+
+test "tools aggregates all groupings, sorts deterministically, filters, and formats without blank lines" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let by_tool = tools(.{})?
+        assert by_tool.totals.calls == 6
+        assert by_tool.totals.ok == 2
+        assert by_tool.totals.errors == 2
+        assert by_tool.totals.pending == 1
+        assert by_tool.totals.running == 1
+        assert by_tool.total_buckets == 5
+        assert by_tool.buckets[0].key == "exec" && by_tool.buckets[0].calls == 2
+        assert by_tool.buckets[1].key == "Read" && by_tool.buckets[1].errors == 1
+        assert by_tool.buckets[2].key == "mcp__repo__query" && by_tool.buckets[2].errors == 1
+
+        let by_rate = tools(.{ sort_by: .Rate })?
+        assert by_rate.buckets[0].key == "Read"
+        assert by_rate.buckets[1].key == "mcp__repo__query"
+        assert by_rate.buckets[2].key == "exec"
+
+        let by_err = tools(.{ sort_by: .Errors, limit: 2 })?
+        assert by_err.buckets.len() == 2
+        assert by_err.total_buckets == 5
+        assert by_err.totals.calls == 6
+        assert by_err.totals.errors == 2
+        let trunc_txt = format_tools(by_err)
+        assert !trunc_txt.contains("\n\n")
+        assert trunc_txt.contains("showing 2 of 5 groups")
+        assert trunc_txt.contains("TOTAL")
+        assert trunc_txt.contains("100.0%")
+
+        let with_sub = tools(.{ include_subagents: true })?
+        assert with_sub.totals.calls == 8
+        assert with_sub.totals.errors == 4
+
+        let by_cat = tools(.{ group_by: .Category })?
+        assert by_cat.buckets.len() == 4
+        assert by_cat.buckets[0].key == "shell" && by_cat.buckets[0].calls == 3
+
+        let by_h = tools(.{ group_by: .Harness })?
+        assert by_h.buckets.len() == 2
+        assert by_h.buckets[0].key == "codex" && by_h.buckets[0].calls == 4
+
+        let by_proj = tools(.{ group_by: .Project, project: .Some("OTHER"), include_subagents: true })?
+        assert by_proj.buckets.len() == 1
+        assert by_proj.buckets[0].key == "/work/other"
+
+        let by_model = tools(.{ group_by: .Model })?
+        assert by_model.buckets.len() == 2
+
+        let .Ok(dr) = parse_date_range(.Some("2026-12-30"), .Some("2026-12-30")) else { assert false; return }
+        let by_day = tools(.{ group_by: .Day, dates: dr, category: .Some(.Mcp), harness: .Some(.Codex) })?
+        assert by_day.buckets.len() == 1
+        assert by_day.buckets[0].key == "2026-12-30"
+        assert by_day.totals.calls == 1
+
+        let empty_res = tools(.{ category: .Some(.Agent) })?
+        assert empty_res.buckets.is_empty()
+        assert format_tools(empty_res) == "No tool calls found.\n"
+    }
+}
+
+test "errors searches Japanese and English excerpts, filters metadata, and formats empty excerpts" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let all = errors(.{})?
+        assert all.count == 2
+        assert all.hits[0].session_id == "codex-beta-1"
+        assert all.hits[1].session_id == "claude-alpha-1"
+
+        let with_sub = errors(.{ include_subagents: true })?
+        assert with_sub.count == 4
+        let sub_txt = format_errors(with_sub)
+        assert sub_txt.contains("[subagent]")
+        assert sub_txt.contains("(no error excerpt)")
+        assert sub_txt.contains("exit=1")
+        assert sub_txt.contains("4 errors (")
+
+        let jp = errors(.{ query: .Some("コンパイル失敗") })?
+        assert jp.count == 1
+        assert jp.hits[0].tool_name == "Read"
+
+        let en = errors(.{ query: .Some("time") })?
+        assert en.count == 1
+        assert en.hits[0].tool_name == "mcp__repo__query"
+
+        let punct = errors(.{ query: .Some("... !!!") })?
+        assert punct.count == 0
+        assert format_errors(punct) == "No tool errors found.\n"
+
+        let by_tool = errors(.{ tool: .Some("REPO"), category: .Some(.Mcp), harness: .Some(.Codex) })?
+        assert by_tool.count == 1
+
+        let by_proj = errors(.{ project: .Some("OTHER"), include_subagents: true })?
+        assert by_proj.count == 1
+        assert by_proj.hits[0].session_id == "claude-alpha-2"
+
+        let .Ok(dr) = parse_date_range(.Some("2026-12-28"), .Some("2026-12-28")) else { assert false; return }
+        let by_date = errors(.{ dates: dr, limit: 1 })?
+        assert by_date.count == 1
+        assert by_date.hits[0].session_id == "claude-alpha-1"
+    }
+}
+
+test "tools, errors, and show cover subagent direct view, fractional rates, rate tie-breaks, and metadata fallbacks" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let direct_sub = show(.{ session_id: "claude-alpha-2", include_tools: true })?
+        assert direct_sub.tool_calls.len() == 1
+        assert direct_sub.tool_calls[0].call_id == "tu4"
+
+        aglog.db.apply_session_update("codex-sub-1", .Codex, "/p/xs1.jsonl", aglog.domain.SessionPatch {
+            is_subagent: .Some(true),
+            started_at: .Some("2026-12-29T00:00:00Z"),
+        }, 0)?
+        aglog.db.insert_tool_calls("codex-sub-1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "cs1", tool_name: "exec", tool_category: .Shell, arg_summary: "sub cmd", timestamp: "" },
+        ])?
+        aglog.db.apply_tool_results("codex-sub-1", [
+            aglog.domain.ParsedToolResult { call_id: "cs1", status: .Error, exit_code: .Some(1), error_excerpt: "subagent codex err" },
+        ])?
+
+        let default_tools = tools(.{})?
+        assert default_tools.totals.calls == 6
+        let default_errs = errors(.{})?
+        assert default_errs.count == 2
+
+        let .Ok(dr_29) = parse_date_range(.Some("2026-12-29"), .Some("2026-12-29")) else { assert false; return }
+        let sub_proj = tools(.{ group_by: .Project, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_proj.buckets.len() == 1
+        assert sub_proj.buckets[0].key == "unknown"
+        let sub_model = tools(.{ group_by: .Model, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_model.buckets.len() == 1
+        assert sub_model.buckets[0].key == "unknown"
+        let sub_day = tools(.{ group_by: .Day, dates: dr_29.clone(), include_subagents: true })?
+        assert sub_day.buckets.len() == 1
+        assert sub_day.buckets[0].key == "2026-12-29"
+        let sub_errs = errors(.{ dates: dr_29, include_subagents: true })?
+        assert sub_errs.count == 1
+        assert sub_errs.hits[0].call_id == "cs1"
+
+        aglog.db.apply_session_update("rate-s1", .Claude, "/p/r1.jsonl", aglog.domain.SessionPatch {
+            cwd: .Some("/work/rates"),
+            model: .Some("claude-opus"),
+            started_at: .Some("2026-12-27T00:00:00Z"),
+        }, 0)?
+        aglog.db.insert_tool_calls("rate-s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "rf1", tool_name: "FracTool", tool_category: .Other, arg_summary: "a", timestamp: "2026-12-27T01:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "rf2", tool_name: "FracTool", tool_category: .Other, arg_summary: "b", timestamp: "2026-12-27T01:01:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "rf3", tool_name: "FracTool", tool_category: .Other, arg_summary: "c", timestamp: "2026-12-27T01:02:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "tb1", tool_name: "TieBig", tool_category: .Other, arg_summary: "d", timestamp: "2026-12-27T02:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "tb2", tool_name: "TieBig", tool_category: .Other, arg_summary: "e", timestamp: "2026-12-27T02:01:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "ts1", tool_name: "TieSmall", tool_category: .Other, arg_summary: "f", timestamp: "2026-12-27T03:00:00Z" },
+        ])?
+        aglog.db.apply_tool_results("rate-s1", [
+            aglog.domain.ParsedToolResult { call_id: "rf1", status: .Error, error_excerpt: "frac err" },
+            aglog.domain.ParsedToolResult { call_id: "rf2", status: .Ok },
+            aglog.domain.ParsedToolResult { call_id: "rf3", status: .Ok },
+            aglog.domain.ParsedToolResult { call_id: "tb1", status: .Error, error_excerpt: "tie big 1" },
+            aglog.domain.ParsedToolResult { call_id: "tb2", status: .Error, error_excerpt: "tie big 2" },
+            aglog.domain.ParsedToolResult { call_id: "ts1", status: .Error, error_excerpt: "tie small" },
+        ])?
+
+        let .Ok(dr_27) = parse_date_range(.Some("2026-12-27"), .Some("2026-12-27")) else { assert false; return }
+        let by_rate = tools(.{ harness: .Some(.Claude), dates: dr_27, sort_by: .Rate })?
+        assert by_rate.buckets.len() == 3
+        assert by_rate.buckets[0].key == "TieBig"
+        assert by_rate.buckets[1].key == "TieSmall"
+        assert by_rate.buckets[2].key == "FracTool"
+        assert by_rate.buckets[2].error_rate_pct == 33.3f64
+        let txt = format_tools(by_rate)
+        assert txt.contains("33.3%")
     }
 }

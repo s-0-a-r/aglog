@@ -231,6 +231,7 @@ pub fn search(filter: SearchFilter) -> SearchResult needs { sql.Db, std.sys.Cloc
 pub struct ShowOptions {
     pub session_id: str,
     pub max_chars: Option<u64> = .None,
+    pub include_tools: bool = false,
     pub include_subagents: bool = false,
 }
 
@@ -317,12 +318,42 @@ pub struct SubagentSummary {
     pub updated_at: str,
 }
 
+@derive(sql.Row)
+priv struct ShowToolCallRow {
+    call_seq: i64,
+    call_id: str,
+    tool_name: str,
+    tool_category: str,
+    arg_summary: str,
+    status: str,
+    exit_code: Option<i64>,
+    error_excerpt: str,
+    timestamp: str,
+    is_sidechain: i64,
+}
+
+/// One tool invocation returned by `show --tools`.
+@derive(std.Json, Eq, Show)
+pub struct ShowToolCall {
+    pub call_seq: i64,
+    pub call_id: str,
+    pub tool_name: str,
+    pub tool_category: str,
+    pub arg_summary: str,
+    pub status: str,
+    pub exit_code: Option<i64>,
+    pub error_excerpt: str,
+    pub timestamp: str,
+    pub is_sidechain: bool,
+}
+
 /// Output payload for `aglog show`.
 @derive(std.Json, Eq, Show)
 pub struct ShowResult {
     pub session: SessionDetail,
     pub turns: Vec<ShowTurn>,
     pub subagents: Vec<SubagentSummary>,
+    pub tool_calls: Vec<ShowToolCall> = [],
 }
 
 priv fn row_to_detail(move r: SessionDetailRow) -> SessionDetail {
@@ -415,10 +446,39 @@ pub fn show(opts: ShowOptions) -> ShowResult needs { sql.Db } fails { sql.Error,
     } else {
         []
     }
+    let tool_calls: Vec<ShowToolCall> = []
+    if opts.include_tools {
+        let tc_rows = if opts.include_subagents || session.is_subagent {
+            sql.query_as<ShowToolCallRow>(
+                "SELECT call_seq, call_id, tool_name, tool_category, arg_summary, status, exit_code, error_excerpt, timestamp, is_sidechain FROM tool_calls WHERE session_id = ?1 ORDER BY call_seq ASC",
+                [sql.text(session.id)],
+            )?
+        } else {
+            sql.query_as<ShowToolCallRow>(
+                "SELECT call_seq, call_id, tool_name, tool_category, arg_summary, status, exit_code, error_excerpt, timestamp, is_sidechain FROM tool_calls WHERE session_id = ?1 AND is_sidechain = 0 ORDER BY call_seq ASC",
+                [sql.text(session.id)],
+            )?
+        }
+        for r in move tc_rows {
+            tool_calls.push(ShowToolCall {
+                call_seq: r.call_seq,
+                call_id: r.call_id,
+                tool_name: r.tool_name,
+                tool_category: r.tool_category,
+                arg_summary: r.arg_summary,
+                status: r.status,
+                exit_code: r.exit_code,
+                error_excerpt: r.error_excerpt,
+                timestamp: r.timestamp,
+                is_sidechain: r.is_sidechain != 0,
+            })
+        }
+    }
     ShowResult {
         session,
         turns,
         subagents,
+        tool_calls,
     }
 }
 
@@ -475,6 +535,448 @@ pub struct StatsResult {
     pub until: str,
     pub totals: StatsTotals,
     pub buckets: Vec<StatsBucket>,
+}
+
+/// Grouping dimension for `aglog tools`.
+@derive(Copy, Eq, Show)
+pub enum ToolsGroupBy {
+    Tool,
+    Category,
+    Harness,
+    Project,
+    Day,
+    Model,
+}
+
+pub fn ToolsGroupBy.as_str(g: ToolsGroupBy) -> str {
+    match g {
+        .Tool => "tool",
+        .Category => "category",
+        .Harness => "harness",
+        .Project => "project",
+        .Day => "day",
+        .Model => "model",
+    }
+}
+
+pub fn ToolsGroupBy.from_str(s: str) -> Option<ToolsGroupBy> {
+    match s {
+        "tool" => .Some(.Tool),
+        "category" => .Some(.Category),
+        "harness" => .Some(.Harness),
+        "project" => .Some(.Project),
+        "day" => .Some(.Day),
+        "model" => .Some(.Model),
+        _ => .None,
+    }
+}
+
+/// Sort mode for `aglog tools`.
+@derive(Copy, Eq, Show)
+pub enum ToolsSortBy {
+    Calls,
+    Errors,
+    Rate,
+}
+
+pub fn ToolsSortBy.as_str(s: ToolsSortBy) -> str {
+    match s {
+        .Calls => "calls",
+        .Errors => "errors",
+        .Rate => "rate",
+    }
+}
+
+pub fn ToolsSortBy.from_str(s: str) -> Option<ToolsSortBy> {
+    match s {
+        "calls" => .Some(.Calls),
+        "errors" => .Some(.Errors),
+        "rate" => .Some(.Rate),
+        _ => .None,
+    }
+}
+
+/// Filter parameters for `tools`.
+@derive(Eq, Show)
+pub struct ToolsFilter {
+    pub group_by: ToolsGroupBy = .Tool,
+    pub harness: Option<aglog.domain.Harness> = .None,
+    pub category: Option<aglog.domain.ToolCategory> = .None,
+    pub project: Option<str> = .None,
+    pub dates: DateRange = DateRange {},
+    pub sort_by: ToolsSortBy = .Calls,
+    pub include_subagents: bool = false,
+    pub limit: SearchLimit = 50,
+}
+
+@derive(sql.Row)
+priv struct ToolsBucketRow {
+    key: str,
+    calls: i64,
+    ok: i64,
+    errors: i64,
+    pending: i64,
+    running: i64,
+}
+
+/// One aggregated tool-call row returned by `tools`.
+@derive(std.Json, Show)
+pub struct ToolsBucket {
+    pub key: str,
+    pub calls: i64,
+    pub ok: i64,
+    pub errors: i64,
+    pub pending: i64,
+    pub running: i64,
+    pub error_rate_pct: f64,
+}
+
+/// Grand totals across all matching groups for `tools`.
+@derive(Copy, std.Json, Show)
+pub struct ToolsTotals {
+    pub calls: i64 = 0,
+    pub ok: i64 = 0,
+    pub errors: i64 = 0,
+    pub pending: i64 = 0,
+    pub running: i64 = 0,
+    pub error_rate_pct: f64 = 0.0f64,
+}
+
+/// Output payload for `aglog tools`.
+@derive(std.Json, Show)
+pub struct ToolsResult {
+    pub group_by: str,
+    pub sort_by: str,
+    pub include_subagents: bool,
+    pub since: str,
+    pub until: str,
+    pub total_buckets: u64,
+    pub elapsed_ms: u64,
+    pub totals: ToolsTotals,
+    pub buckets: Vec<ToolsBucket>,
+}
+
+priv fn error_rate_tenths(errors: i64, calls: i64) -> i64 {
+    if calls <= 0 || errors <= 0 {
+        return 0
+    }
+    if errors >= calls {
+        return 1000
+    }
+    (errors * 1000 + calls / 2) / calls
+}
+
+priv fn format_rate_pct(tenths: i64) -> str {
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+priv fn cmp_i64_desc(a: i64, b: i64) -> std.Ordering {
+    if a > b {
+        .Less
+    } else if a < b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_str_asc(a: str, b: str) -> std.Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_rate_desc(a: ToolsBucket, b: ToolsBucket) -> std.Ordering {
+    if a.calls <= 0 && b.calls <= 0 {
+        return .Equal
+    }
+    if a.calls <= 0 {
+        return .Greater
+    }
+    if b.calls <= 0 {
+        return .Less
+    }
+    if a.calls > 1_000_000_000 || b.calls > 1_000_000_000 {
+        let ar = a.errors.to_f64() / a.calls.to_f64()
+        let br = b.errors.to_f64() / b.calls.to_f64()
+        if ar > br {
+            .Less
+        } else if ar < br {
+            .Greater
+        } else {
+            .Equal
+        }
+    } else {
+        let lhs = a.errors * b.calls
+        let rhs = b.errors * a.calls
+        if lhs > rhs {
+            .Less
+        } else if lhs < rhs {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn cmp_tools_bucket(a: ToolsBucket, b: ToolsBucket, sort_by: ToolsSortBy) -> std.Ordering {
+    match sort_by {
+        .Calls => {
+            let c1 = cmp_i64_desc(a.calls, b.calls)
+            if !(c1 is .Equal) { return c1 }
+            let c2 = cmp_i64_desc(a.errors, b.errors)
+            if !(c2 is .Equal) { return c2 }
+            cmp_str_asc(a.key, b.key)
+        }
+        .Errors => {
+            let c1 = cmp_i64_desc(a.errors, b.errors)
+            if !(c1 is .Equal) { return c1 }
+            let c2 = cmp_i64_desc(a.calls, b.calls)
+            if !(c2 is .Equal) { return c2 }
+            cmp_str_asc(a.key, b.key)
+        }
+        .Rate => {
+            let c1 = cmp_rate_desc(a, b)
+            if !(c1 is .Equal) { return c1 }
+            let c2 = cmp_i64_desc(a.errors, b.errors)
+            if !(c2 is .Equal) { return c2 }
+            let c3 = cmp_i64_desc(a.calls, b.calls)
+            if !(c3 is .Equal) { return c3 }
+            cmp_str_asc(a.key, b.key)
+        }
+    }
+}
+
+/// Aggregate tool call counts and error rates grouped by `filter.group_by`.
+pub fn tools(filter: ToolsFilter) -> ToolsResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let timer = std.time.Timer.start()
+    let ts_expr = "COALESCE(NULLIF(t.timestamp, ''), NULLIF(s.updated_at, ''), s.started_at)"
+    let key_expr = match filter.group_by {
+        .Tool => "t.tool_name",
+        .Category => "t.tool_category",
+        .Harness => "s.harness",
+        .Project => "COALESCE(NULLIF(s.cwd, ''), 'unknown')",
+        .Day => "CASE WHEN $ts_expr != '' THEN substr($ts_expr, 1, 10) ELSE 'unknown' END",
+        .Model => "COALESCE(NULLIF(s.model, ''), 'unknown')",
+    }
+    let query_sql = "SELECT $key_expr AS key, COUNT(*) AS calls, SUM(CASE WHEN t.status = 'ok' THEN 1 ELSE 0 END) AS ok, SUM(CASE WHEN t.status = 'error' THEN 1 ELSE 0 END) AS errors, SUM(CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END) AS pending, SUM(CASE WHEN t.status = 'running' THEN 1 ELSE 0 END) AS running FROM tool_calls t JOIN sessions s ON s.id = t.session_id WHERE 1 = 1"
+    let params: Vec<sql.Val> = []
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0 AND t.is_sidechain = 0")
+    }
+    if filter.harness is .Some(h) {
+        query_sql.push(" AND s.harness = ?")
+        params.push(sql.text(h.as_str()))
+    }
+    if filter.category is .Some(c) {
+        query_sql.push(" AND t.tool_category = ?")
+        params.push(sql.text(c.as_str()))
+    }
+    if filter.project is .Some(proj) {
+        if !proj.is_empty() {
+            query_sql.push(" AND instr(lower(s.cwd), lower(?)) > 0")
+            params.push(sql.text(proj))
+        }
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND $ts_expr >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND $ts_expr != '' AND $ts_expr < ?")
+        params.push(sql.text(until_ex))
+    }
+    query_sql.push(" GROUP BY $key_expr")
+
+    let rows = sql.query_as<ToolsBucketRow>(query_sql, params.view_of())?
+    let all_buckets: Vec<ToolsBucket> = []
+    let totals = ToolsTotals {}
+    for r in move rows {
+        totals.calls = totals.calls.saturating_add(r.calls)
+        totals.ok = totals.ok.saturating_add(r.ok)
+        totals.errors = totals.errors.saturating_add(r.errors)
+        totals.pending = totals.pending.saturating_add(r.pending)
+        totals.running = totals.running.saturating_add(r.running)
+        let rate = error_rate_tenths(r.errors, r.calls).to_f64() / 10.0f64
+        all_buckets.push(ToolsBucket {
+            key: r.key,
+            calls: r.calls,
+            ok: r.ok,
+            errors: r.errors,
+            pending: r.pending,
+            running: r.running,
+            error_rate_pct: rate,
+        })
+    }
+    totals.error_rate_pct = error_rate_tenths(totals.errors, totals.calls).to_f64() / 10.0f64
+    let sort_by = filter.sort_by
+    all_buckets.sort_by(|a, b| cmp_tools_bucket(a, b, sort_by))
+    let total_buckets = all_buckets.len()
+    let lim: u64 = filter.limit
+    let keep = std.num.min(total_buckets, lim)
+    let buckets: Vec<ToolsBucket> = []
+    for i in 0..keep {
+        buckets.push(all_buckets[i].clone())
+    }
+    ToolsResult {
+        group_by: filter.group_by.as_str(),
+        sort_by: filter.sort_by.as_str(),
+        include_subagents: filter.include_subagents,
+        since: match filter.dates.since { .Some(s) => s.clone(), .None => "" },
+        until: match filter.dates.until_raw { .Some(s) => s.clone(), .None => "" },
+        total_buckets,
+        elapsed_ms: timer.elapsed_ms(),
+        totals,
+        buckets,
+    }
+}
+
+/// Filter parameters for `errors`.
+@derive(Eq, Show)
+pub struct ErrorsFilter {
+    pub query: Option<str> = .None,
+    pub harness: Option<aglog.domain.Harness> = .None,
+    pub tool: Option<str> = .None,
+    pub category: Option<aglog.domain.ToolCategory> = .None,
+    pub project: Option<str> = .None,
+    pub dates: DateRange = DateRange {},
+    pub include_subagents: bool = false,
+    pub limit: SearchLimit = 20,
+}
+
+@derive(sql.Row)
+priv struct ErrorRow {
+    tool_call_id: i64,
+    session_id: str,
+    call_seq: i64,
+    call_id: str,
+    harness: str,
+    tool_name: str,
+    tool_category: str,
+    arg_summary: str,
+    exit_code: Option<i64>,
+    error_excerpt: str,
+    timestamp: str,
+    cwd: str,
+    is_subagent: i64,
+}
+
+/// One matching tool error returned by `errors`.
+@derive(std.Json, Eq, Show)
+pub struct ErrorHit {
+    pub tool_call_id: i64,
+    pub session_id: str,
+    pub call_seq: i64,
+    pub call_id: str,
+    pub harness: str,
+    pub tool_name: str,
+    pub tool_category: str,
+    pub arg_summary: str,
+    pub exit_code: Option<i64>,
+    pub error_excerpt: str,
+    pub timestamp: str,
+    pub cwd: str,
+    pub is_subagent: bool,
+}
+
+/// Output payload for `aglog errors`.
+@derive(std.Json, Eq, Show)
+pub struct ErrorsResult {
+    pub query: str,
+    pub count: u64,
+    pub elapsed_ms: u64,
+    pub hits: Vec<ErrorHit>,
+}
+
+/// Search tool errors via `tool_errors_fts` and metadata filters.
+pub fn errors(filter: ErrorsFilter) -> ErrorsResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let timer = std.time.Timer.start()
+    let raw_query = match filter.query {
+        .Some(q) => q.trim(),
+        .None => "",
+    }
+    let ts_expr = "COALESCE(NULLIF(t.timestamp, ''), NULLIF(s.updated_at, ''), s.started_at)"
+    let query_sql = ""
+    let params: Vec<sql.Val> = []
+    if !raw_query.is_empty() {
+        let .Some(fts_query) = aglog.normalize.build_fts_query(raw_query) else {
+            return ErrorsResult {
+                query: raw_query,
+                count: 0,
+                elapsed_ms: timer.elapsed_ms(),
+                hits: [],
+            }
+        }
+        query_sql = "SELECT t.id AS tool_call_id, t.session_id, t.call_seq, t.call_id, s.harness, t.tool_name, t.tool_category, t.arg_summary, t.exit_code, t.error_excerpt, $ts_expr AS timestamp, s.cwd, CASE WHEN s.is_subagent != 0 OR t.is_sidechain != 0 THEN 1 ELSE 0 END AS is_subagent FROM tool_calls t JOIN tool_errors_fts f ON t.id = f.rowid JOIN sessions s ON s.id = t.session_id WHERE tool_errors_fts MATCH ? AND t.status = 'error'"
+        params.push(sql.text(fts_query))
+    } else {
+        query_sql = "SELECT t.id AS tool_call_id, t.session_id, t.call_seq, t.call_id, s.harness, t.tool_name, t.tool_category, t.arg_summary, t.exit_code, t.error_excerpt, $ts_expr AS timestamp, s.cwd, CASE WHEN s.is_subagent != 0 OR t.is_sidechain != 0 THEN 1 ELSE 0 END AS is_subagent FROM tool_calls t JOIN sessions s ON s.id = t.session_id WHERE t.status = 'error'"
+    }
+    if !filter.include_subagents {
+        query_sql.push(" AND s.is_subagent = 0 AND t.is_sidechain = 0")
+    }
+    if filter.harness is .Some(h) {
+        query_sql.push(" AND s.harness = ?")
+        params.push(sql.text(h.as_str()))
+    }
+    if filter.tool is .Some(tool_sub) {
+        if !tool_sub.is_empty() {
+            query_sql.push(" AND instr(lower(t.tool_name), lower(?)) > 0")
+            params.push(sql.text(tool_sub))
+        }
+    }
+    if filter.category is .Some(c) {
+        query_sql.push(" AND t.tool_category = ?")
+        params.push(sql.text(c.as_str()))
+    }
+    if filter.project is .Some(proj) {
+        if !proj.is_empty() {
+            query_sql.push(" AND instr(lower(s.cwd), lower(?)) > 0")
+            params.push(sql.text(proj))
+        }
+    }
+    if filter.dates.since is .Some(since) {
+        query_sql.push(" AND $ts_expr >= ?")
+        params.push(sql.text(since))
+    }
+    if filter.dates.until_exclusive is .Some(until_ex) {
+        query_sql.push(" AND $ts_expr != '' AND $ts_expr < ?")
+        params.push(sql.text(until_ex))
+    }
+    let lim: u64 = filter.limit
+    query_sql.push(" ORDER BY $ts_expr DESC, t.id DESC LIMIT ?")
+    params.push(sql.int(lim.to_i64()))
+
+    let rows = sql.query_as<ErrorRow>(query_sql, params.view_of())?
+    let hits: Vec<ErrorHit> = []
+    for r in move rows {
+        hits.push(ErrorHit {
+            tool_call_id: r.tool_call_id,
+            session_id: r.session_id,
+            call_seq: r.call_seq,
+            call_id: r.call_id,
+            harness: r.harness,
+            tool_name: r.tool_name,
+            tool_category: r.tool_category,
+            arg_summary: r.arg_summary,
+            exit_code: r.exit_code,
+            error_excerpt: r.error_excerpt,
+            timestamp: r.timestamp,
+            cwd: r.cwd,
+            is_subagent: r.is_subagent != 0,
+        })
+    }
+    let count = hits.len()
+    ErrorsResult {
+        query: raw_query,
+        count,
+        elapsed_ms: timer.elapsed_ms(),
+        hits,
+    }
 }
 
 /// Sum token counters using saturating arithmetic.
@@ -718,6 +1220,33 @@ pub fn format_show(res: ShowResult) -> str {
             out.push("  ${sub.id} | ${sub.harness} | ${sub.message_count} msgs | $label\n")
         }
     }
+    if !res.tool_calls.is_empty() {
+        out.push("\ntool_calls (${res.tool_calls.len()}):\n")
+        for tc in res.tool_calls {
+            let exit_part = match tc.exit_code {
+                .Some(ec) => " exit=$ec",
+                .None => "",
+            }
+            let ts = if tc.timestamp.is_empty() { "-" } else { tc.timestamp }
+            let side_part = if tc.is_sidechain { " [sidechain]" } else { "" }
+            out.push("  [${tc.call_seq}] ${tc.tool_name} (${tc.tool_category}) | ${tc.status}$exit_part | $ts$side_part\n")
+            if !tc.arg_summary.is_empty() {
+                out.push("    arg: ${tc.arg_summary}\n")
+            }
+            if !tc.error_excerpt.is_empty() {
+                out.push("    err: ${aglog.normalize.single_line_snippet(tc.error_excerpt, 200)}\n")
+            }
+        }
+    }
+    out
+}
+
+priv fn format_table(rows: Vec<Vec<str>>) -> str {
+    let widths = std.text.column_widths(rows)
+    let out = ""
+    for row in rows {
+        std.text.push_row(mut out, row, widths)
+    }
     out
 }
 
@@ -749,11 +1278,72 @@ pub fn format_stats(res: StatsResult) -> str {
         "${t.output_tokens}",
         "${t.total_tokens}",
     ])
-    let widths = std.text.column_widths(rows)
-    let out = ""
-    for row in rows {
-        std.text.push_row(mut out, row, widths)
-        out.push("\n")
+    format_table(rows)
+}
+
+/// Format aggregated tool-call statistics as an aligned plain-text table.
+pub fn format_tools(res: ToolsResult) -> str {
+    if res.buckets.is_empty() {
+        return "No tool calls found.\n"
     }
+    let rows: Vec<Vec<str>> = [
+        [res.group_by.clone(), "calls", "ok", "errors", "pending", "running", "err_rate"],
+    ]
+    for b in res.buckets {
+        rows.push([
+            b.key.clone(),
+            "${b.calls}",
+            "${b.ok}",
+            "${b.errors}",
+            "${b.pending}",
+            "${b.running}",
+            format_rate_pct(error_rate_tenths(b.errors, b.calls)),
+        ])
+    }
+    let t = res.totals
+    rows.push([
+        "TOTAL",
+        "${t.calls}",
+        "${t.ok}",
+        "${t.errors}",
+        "${t.pending}",
+        "${t.running}",
+        format_rate_pct(error_rate_tenths(t.errors, t.calls)),
+    ])
+    let out = format_table(rows)
+    if res.total_buckets > res.buckets.len() {
+        out.push("showing ${res.buckets.len()} of ${res.total_buckets} groups\n")
+    }
+    out
+}
+
+/// Format tool error hits for terminal output.
+pub fn format_errors(res: ErrorsResult) -> str {
+    if res.hits.is_empty() {
+        return "No tool errors found.\n"
+    }
+    let out = ""
+    for hit in res.hits {
+        let ts = if hit.timestamp.is_empty() { "-" } else { hit.timestamp }
+        let exit_part = match hit.exit_code {
+            .Some(ec) => " exit=$ec",
+            .None => "",
+        }
+        let sub_tag = if hit.is_subagent { " [subagent]" } else { "" }
+        out.push("${hit.harness} | $ts | ${hit.session_id} #${hit.call_seq} | ${hit.tool_name} (${hit.tool_category})$exit_part$sub_tag\n")
+        if !hit.arg_summary.is_empty() {
+            out.push("  arg: ${hit.arg_summary}\n")
+        }
+        if !hit.cwd.is_empty() {
+            out.push("  cwd: ${hit.cwd}\n")
+        }
+        let err_line = if hit.error_excerpt.is_empty() {
+            "(no error excerpt)"
+        } else {
+            aglog.normalize.single_line_snippet(hit.error_excerpt, 200)
+        }
+        out.push("  err: $err_line\n")
+    }
+    out.push("${res.count} errors (${res.elapsed_ms} ms)\n")
     out
 }
