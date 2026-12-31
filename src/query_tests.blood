@@ -293,3 +293,65 @@ test "list_sessions orders newest first and filters by harness, project, dates, 
         assert total_tokens(100, 40, 10, 50) == 200
     }
 }
+
+test "tools aggregates all groupings, sorts deterministically, filters, and formats without blank lines" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        seed_sample_data()?
+
+        let by_tool = tools(.{})?
+        assert by_tool.totals.calls == 6
+        assert by_tool.totals.ok == 2
+        assert by_tool.totals.errors == 2
+        assert by_tool.totals.pending == 1
+        assert by_tool.totals.running == 1
+        assert by_tool.total_buckets == 5
+        assert by_tool.buckets[0].key == "exec" && by_tool.buckets[0].calls == 2
+        assert by_tool.buckets[1].key == "Read" && by_tool.buckets[1].errors == 1
+        assert by_tool.buckets[2].key == "mcp__repo__query" && by_tool.buckets[2].errors == 1
+
+        let by_rate = tools(.{ sort_by: .Rate })?
+        assert by_rate.buckets[0].key == "Read"
+        assert by_rate.buckets[1].key == "mcp__repo__query"
+        assert by_rate.buckets[2].key == "exec"
+
+        let by_err = tools(.{ sort_by: .Errors, limit: 2 })?
+        assert by_err.buckets.len() == 2
+        assert by_err.total_buckets == 5
+        assert by_err.totals.calls == 6
+        assert by_err.totals.errors == 2
+        let trunc_txt = format_tools(by_err)
+        assert !trunc_txt.contains("\n\n")
+        assert trunc_txt.contains("showing 2 of 5 groups")
+        assert trunc_txt.contains("TOTAL")
+        assert trunc_txt.contains("100.0%")
+
+        let with_sub = tools(.{ include_subagents: true })?
+        assert with_sub.totals.calls == 8
+        assert with_sub.totals.errors == 4
+
+        let by_cat = tools(.{ group_by: .Category })?
+        assert by_cat.buckets.len() == 4
+        assert by_cat.buckets[0].key == "shell" && by_cat.buckets[0].calls == 3
+
+        let by_h = tools(.{ group_by: .Harness })?
+        assert by_h.buckets.len() == 2
+        assert by_h.buckets[0].key == "codex" && by_h.buckets[0].calls == 4
+
+        let by_proj = tools(.{ group_by: .Project, project: .Some("OTHER"), include_subagents: true })?
+        assert by_proj.buckets.len() == 1
+        assert by_proj.buckets[0].key == "/work/other"
+
+        let by_model = tools(.{ group_by: .Model })?
+        assert by_model.buckets.len() == 2
+
+        let .Ok(dr) = parse_date_range(.Some("2026-12-30"), .Some("2026-12-30")) else { assert false; return }
+        let by_day = tools(.{ group_by: .Day, dates: dr, category: .Some(.Mcp), harness: .Some(.Codex) })?
+        assert by_day.buckets.len() == 1
+        assert by_day.buckets[0].key == "2026-12-30"
+        assert by_day.totals.calls == 1
+
+        let empty_res = tools(.{ category: .Some(.Agent) })?
+        assert empty_res.buckets.is_empty()
+        assert format_tools(empty_res) == "No tool calls found.\n"
+    }
+}

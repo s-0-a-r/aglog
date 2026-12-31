@@ -134,6 +134,19 @@ pub fn ToolCategory.as_str(c: ToolCategory) -> str {
     }
 }
 
+pub fn ToolCategory.from_str(s: str) -> Option<ToolCategory> {
+    match s {
+        "shell" => .Some(.Shell),
+        "file_read" => .Some(.FileRead),
+        "file_write" => .Some(.FileWrite),
+        "search" => .Some(.Search),
+        "mcp" => .Some(.Mcp),
+        "agent" => .Some(.Agent),
+        "other" => .Some(.Other),
+        _ => .None,
+    }
+}
+
 /// Map a raw harness tool name into one of the seven normalized categories.
 pub fn classify_tool_category(name: str) -> ToolCategory {
     if name.starts_with("mcp__") || name.starts_with("mcp_") || name == "ToolSearch" {

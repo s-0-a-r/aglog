@@ -184,12 +184,34 @@ test "cli parses search, show, and stats flags and rejects invalid option values
     assert st.no_sync
     assert st.json
 
+    let p_tools = cli.parse_versioned<Cli>(
+        "aglog",
+        "0.1.0",
+        ["tools", "--by", "category", "--harness", "claude", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--sort", "rate", "--include-subagents", "--limit", "10", "--no-sync", "--json"],
+    )?
+    let .Tools(tl) = p_tools else { assert false; return }
+    assert tl.by == .Some("category")
+    assert tl.harness == .Some("claude")
+    assert tl.category == .Some("shell")
+    assert tl.project == .Some("aglog")
+    assert tl.since == .Some("2026-12-01")
+    assert tl.until == .Some("2026-12-31")
+    assert tl.sort == .Some("rate")
+    assert tl.include_subagents
+    assert tl.limit == .Some(10)
+    assert tl.no_sync
+    assert tl.json
+
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
         assert run_cli(["search", "--harness", "unknown"]) == 2
         assert run_cli(["search", "--since", "bad-date"]) == 2
         assert run_cli(["search", "--limit", "0"]) == 2
         assert run_cli(["show", "sess-1", "--max-chars", "0"]) == 2
         assert run_cli(["stats", "--by", "invalid"]) == 2
+        assert run_cli(["tools", "--by", "invalid"]) == 2
+        assert run_cli(["tools", "--category", "invalid"]) == 2
+        assert run_cli(["tools", "--sort", "invalid"]) == 2
+        assert run_cli(["tools", "--limit", "0"]) == 2
     }
 }
 
@@ -294,6 +316,17 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert st.totals.sessions == 2
             assert st.buckets.len() == 1
             assert st.buckets[0].key == "2026-12-30"
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["tools", "--by", "tool", "--sort", "errors", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let tr = std.json.decode<aglog.query.ToolsResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert tr.totals.calls == 1
+            assert tr.totals.errors == 1
+            assert tr.buckets.len() == 1
+            assert tr.buckets[0].key == "Bash"
         }
     }
 }
