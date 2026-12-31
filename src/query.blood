@@ -231,6 +231,7 @@ pub fn search(filter: SearchFilter) -> SearchResult needs { sql.Db, std.sys.Cloc
 pub struct ShowOptions {
     pub session_id: str,
     pub max_chars: Option<u64> = .None,
+    pub include_tools: bool = false,
     pub include_subagents: bool = false,
 }
 
@@ -317,12 +318,42 @@ pub struct SubagentSummary {
     pub updated_at: str,
 }
 
+@derive(sql.Row)
+priv struct ShowToolCallRow {
+    call_seq: i64,
+    call_id: str,
+    tool_name: str,
+    tool_category: str,
+    arg_summary: str,
+    status: str,
+    exit_code: Option<i64>,
+    error_excerpt: str,
+    timestamp: str,
+    is_sidechain: i64,
+}
+
+/// One tool invocation returned by `show --tools`.
+@derive(std.Json, Eq, Show)
+pub struct ShowToolCall {
+    pub call_seq: i64,
+    pub call_id: str,
+    pub tool_name: str,
+    pub tool_category: str,
+    pub arg_summary: str,
+    pub status: str,
+    pub exit_code: Option<i64>,
+    pub error_excerpt: str,
+    pub timestamp: str,
+    pub is_sidechain: bool,
+}
+
 /// Output payload for `aglog show`.
 @derive(std.Json, Eq, Show)
 pub struct ShowResult {
     pub session: SessionDetail,
     pub turns: Vec<ShowTurn>,
     pub subagents: Vec<SubagentSummary>,
+    pub tool_calls: Vec<ShowToolCall> = [],
 }
 
 priv fn row_to_detail(move r: SessionDetailRow) -> SessionDetail {
@@ -415,10 +446,39 @@ pub fn show(opts: ShowOptions) -> ShowResult needs { sql.Db } fails { sql.Error,
     } else {
         []
     }
+    let tool_calls: Vec<ShowToolCall> = []
+    if opts.include_tools {
+        let tc_rows = if opts.include_subagents || session.is_subagent {
+            sql.query_as<ShowToolCallRow>(
+                "SELECT call_seq, call_id, tool_name, tool_category, arg_summary, status, exit_code, error_excerpt, timestamp, is_sidechain FROM tool_calls WHERE session_id = ?1 ORDER BY call_seq ASC",
+                [sql.text(session.id)],
+            )?
+        } else {
+            sql.query_as<ShowToolCallRow>(
+                "SELECT call_seq, call_id, tool_name, tool_category, arg_summary, status, exit_code, error_excerpt, timestamp, is_sidechain FROM tool_calls WHERE session_id = ?1 AND is_sidechain = 0 ORDER BY call_seq ASC",
+                [sql.text(session.id)],
+            )?
+        }
+        for r in move tc_rows {
+            tool_calls.push(ShowToolCall {
+                call_seq: r.call_seq,
+                call_id: r.call_id,
+                tool_name: r.tool_name,
+                tool_category: r.tool_category,
+                arg_summary: r.arg_summary,
+                status: r.status,
+                exit_code: r.exit_code,
+                error_excerpt: r.error_excerpt,
+                timestamp: r.timestamp,
+                is_sidechain: r.is_sidechain != 0,
+            })
+        }
+    }
     ShowResult {
         session,
         turns,
         subagents,
+        tool_calls,
     }
 }
 
@@ -716,6 +776,24 @@ pub fn format_show(res: ShowResult) -> str {
         for sub in res.subagents {
             let label = if sub.title.is_empty() { sub.model } else { sub.title }
             out.push("  ${sub.id} | ${sub.harness} | ${sub.message_count} msgs | $label\n")
+        }
+    }
+    if !res.tool_calls.is_empty() {
+        out.push("\ntool_calls (${res.tool_calls.len()}):\n")
+        for tc in res.tool_calls {
+            let exit_part = match tc.exit_code {
+                .Some(ec) => " exit=$ec",
+                .None => "",
+            }
+            let ts = if tc.timestamp.is_empty() { "-" } else { tc.timestamp }
+            let side_part = if tc.is_sidechain { " [sidechain]" } else { "" }
+            out.push("  [${tc.call_seq}] ${tc.tool_name} (${tc.tool_category}) | ${tc.status}$exit_part | $ts$side_part\n")
+            if !tc.arg_summary.is_empty() {
+                out.push("    arg: ${tc.arg_summary}\n")
+            }
+            if !tc.error_excerpt.is_empty() {
+                out.push("    err: ${aglog.normalize.single_line_snippet(tc.error_excerpt, 200)}\n")
+            }
         }
     }
     out

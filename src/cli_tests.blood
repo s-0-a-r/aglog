@@ -163,11 +163,12 @@ test "cli parses search, show, and stats flags and rejects invalid option values
     let p_show = cli.parse_versioned<Cli>(
         "aglog",
         "0.1.0",
-        ["show", "sess-1", "--max-chars", "120", "--include-subagents", "--no-sync", "--json"],
+        ["show", "sess-1", "--max-chars", "120", "--tools", "--include-subagents", "--no-sync", "--json"],
     )?
     let .Show(sh) = p_show else { assert false; return }
     assert sh.session_id == "sess-1"
     assert sh.max_chars == .Some(120)
+    assert sh.tools
     assert sh.include_subagents
     assert sh.no_sync
     assert sh.json
@@ -230,7 +231,7 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(
             fd,
-            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"追記語句テスト\"}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n",
+            "{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:05Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus\",\"content\":[{\"type\":\"text\",\"text\":\"追記語句テスト\"},{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"Bash\",\"input\":{\"command\":\"blood test\"}}],\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n{\"type\":\"user\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-30T00:00:06Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu1\",\"is_error\":true,\"content\":\"失敗 permission denied\"}]}}\n",
         )?
 
         provide { std.sys.Stdio.Capture } {
@@ -260,6 +261,18 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
             assert sh.turns[0].content == "増分イン..."
             assert sh.subagents.len() == 1
             assert sh.subagents[0].id == "s1:agent:a1"
+            assert sh.tool_calls.is_empty()
+        }
+
+        provide { std.sys.Stdio.Capture } {
+            let args: Vec<str> = ["show", "s1", "--tools", "--no-sync", "--json"]
+            for a in common { args.push(a.clone()) }
+            assert run_cli(args) == 0
+            let sh = std.json.decode<aglog.query.ShowResult>(std.sys.Stdio.Capture.stdout_text()?)?
+            assert sh.tool_calls.len() == 1
+            assert sh.tool_calls[0].tool_name == "Bash"
+            assert sh.tool_calls[0].status == "error"
+            assert sh.tool_calls[0].error_excerpt == "失敗 permission denied"
         }
 
         provide { std.sys.Stdio.Capture } {

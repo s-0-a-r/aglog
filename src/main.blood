@@ -63,6 +63,8 @@ pub struct ShowArgs {
     session_id: str,
     @cli.Command(long: "max-chars", help: "Truncate each turn content to N characters")
     max_chars: Option<u64>,
+    @cli.Command(help: "Include tool calls for this session")
+    tools: bool,
     @cli.Command(long: "include-subagents", help: "Include sidechain turns and child subagent summary")
     include_subagents: bool,
     @cli.Command(long: "no-sync", help: "Skip automatic incremental sync before querying")
@@ -349,6 +351,7 @@ priv fn run_show(move args: ShowArgs) -> u8 needs { std.sys.Fs, std.sys.Env, std
     let opts = aglog.query.ShowOptions {
         session_id: args.session_id,
         max_chars: args.max_chars,
+        include_tools: args.tools,
         include_subagents: args.include_subagents,
     }
     let out_res: Option<aglog.query.ShowResult> = .None
