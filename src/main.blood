@@ -172,7 +172,7 @@ priv fn format_report(report: aglog.domain.IndexReport, as_json: bool) -> str {
         s.push("\n")
         s
     } else {
-        "processed=${report.processed_files} reindexed=${report.reindexed_files} skipped=${report.skipped_files} messages=${report.indexed_messages} failed=${report.failed_files} elapsed_ms=${report.elapsed_ms}\n"
+        "processed=${report.processed_files} reindexed=${report.reindexed_files} skipped=${report.skipped_files} messages=${report.indexed_messages} tools=${report.indexed_tool_calls} failed=${report.failed_files} elapsed_ms=${report.elapsed_ms}\n"
     }
 }
 

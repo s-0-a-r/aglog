@@ -83,6 +83,69 @@ CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN
 END;
 """
 
+const SCHEMA_V2: str = """
+ALTER TABLE indexed_files ADD COLUMN next_tool_seq INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE IF NOT EXISTS tool_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    call_seq INTEGER NOT NULL,
+    call_id TEXT NOT NULL DEFAULT '',
+    tool_name TEXT NOT NULL,
+    tool_category TEXT NOT NULL,
+    arg_summary TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'pending',
+    exit_code INTEGER,
+    error_excerpt TEXT NOT NULL DEFAULT '',
+    error_cjk_bigrams TEXT NOT NULL DEFAULT '',
+    timestamp TEXT NOT NULL DEFAULT '',
+    is_sidechain INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(session_id, call_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session_call_id ON tool_calls(session_id, call_id);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_session_status ON tool_calls(session_id, status);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_status_ts ON tool_calls(status, timestamp);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_name ON tool_calls(tool_name);
+CREATE INDEX IF NOT EXISTS idx_tool_calls_category ON tool_calls(tool_category);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS tool_errors_fts USING fts5(
+    error_excerpt,
+    error_cjk_bigrams,
+    content='tool_calls',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS tool_calls_ai AFTER INSERT ON tool_calls
+WHEN new.error_excerpt != '' BEGIN
+    INSERT INTO tool_errors_fts(rowid, error_excerpt, error_cjk_bigrams)
+    VALUES (new.id, new.error_excerpt, new.error_cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tool_calls_ad AFTER DELETE ON tool_calls
+WHEN old.error_excerpt != '' BEGIN
+    INSERT INTO tool_errors_fts(tool_errors_fts, rowid, error_excerpt, error_cjk_bigrams)
+    VALUES ('delete', old.id, old.error_excerpt, old.error_cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tool_calls_au_del BEFORE UPDATE OF error_excerpt, error_cjk_bigrams ON tool_calls
+WHEN old.error_excerpt != '' BEGIN
+    INSERT INTO tool_errors_fts(tool_errors_fts, rowid, error_excerpt, error_cjk_bigrams)
+    VALUES ('delete', old.id, old.error_excerpt, old.error_cjk_bigrams);
+END;
+
+CREATE TRIGGER IF NOT EXISTS tool_calls_au_ins AFTER UPDATE OF error_excerpt, error_cjk_bigrams ON tool_calls
+WHEN new.error_excerpt != '' BEGIN
+    INSERT INTO tool_errors_fts(rowid, error_excerpt, error_cjk_bigrams)
+    VALUES (new.id, new.error_excerpt, new.error_cjk_bigrams);
+END;
+
+DELETE FROM messages;
+DELETE FROM sessions;
+DELETE FROM indexed_files;
+"""
+
 @derive(sql.Row)
 priv struct FileStateRow {
     path: str,
@@ -93,6 +156,7 @@ priv struct FileStateRow {
     inode: i64,
     byte_offset: i64,
     next_seq: i64,
+    next_tool_seq: i64,
     last_model: str,
     last_msg_key: str,
 }
@@ -118,6 +182,7 @@ priv struct SessionStateRow {
 pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     let migrations: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial_aglog_schema", up: SCHEMA_V1 },
+        sql.Migration { version: 2, name: "tool_calls_and_error_fts", up: SCHEMA_V2 },
     ]
     let _ = sql.migrate(migrations.view_of())?
 }
@@ -125,7 +190,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
 /// Load persisted incremental state for a single source file path.
 pub fn get_file_state(path: str) -> Option<aglog.domain.FileState> needs { sql.Db } fails { sql.Error } {
     let row = sql.query_opt<FileStateRow>(
-        "SELECT path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, last_model, last_msg_key FROM indexed_files WHERE path = ?1",
+        "SELECT path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, next_tool_seq, last_model, last_msg_key FROM indexed_files WHERE path = ?1",
         [sql.text(path)],
     )?
     let .Some(r) = row else {
@@ -141,13 +206,15 @@ pub fn get_file_state(path: str) -> Option<aglog.domain.FileState> needs { sql.D
         inode: std.num.max(r.inode, 0i64).to_u64(),
         byte_offset: aglog.domain.clamp_offset(std.num.max(r.byte_offset, 0i64).to_u64()),
         next_seq: aglog.domain.clamp_seq(std.num.max(r.next_seq, 0i64).to_u64()),
+        next_tool_seq: aglog.domain.clamp_seq(std.num.max(r.next_tool_seq, 0i64).to_u64()),
         last_model: r.last_model,
         last_msg_key: r.last_msg_key,
     })
 }
 
-/// Remove all indexed messages, sessions, and file cursors so FTS delete triggers run cleanly.
+/// Remove all indexed tool calls, messages, sessions, and file cursors so FTS delete triggers run cleanly.
 pub fn clear_all() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM tool_calls", [])?
     let _ = sql.exec("DELETE FROM messages", [])?
     let _ = sql.exec("DELETE FROM sessions", [])?
     let _ = sql.exec("DELETE FROM indexed_files", [])?
@@ -161,9 +228,10 @@ pub fn session_source_path(session_id: str) -> Option<str> needs { sql.Db } fail
     sql.scalar_opt<str>("SELECT source_path FROM sessions WHERE id = ?1", [sql.text(session_id)])?
 }
 
-/// Remove one indexed file cursor and all messages/session metadata owned by `session_id`.
+/// Remove one indexed file cursor and all tool calls/messages/session metadata owned by `session_id`.
 pub fn delete_file_and_session(path: str, session_id: str) needs { sql.Db } fails { sql.Error } {
     if !session_id.is_empty() {
+        let _ = sql.exec("DELETE FROM tool_calls WHERE session_id = ?1", [sql.text(session_id)])?
         let _ = sql.exec("DELETE FROM messages WHERE session_id = ?1", [sql.text(session_id)])?
         let _ = sql.exec("DELETE FROM sessions WHERE id = ?1", [sql.text(session_id)])?
     }
@@ -173,7 +241,7 @@ pub fn delete_file_and_session(path: str, session_id: str) needs { sql.Db } fail
 /// Insert or replace the incremental cursor row for a source file.
 pub fn upsert_file_state(state: aglog.domain.FileState) needs { sql.Db } fails { sql.Error } {
     let _ = sql.exec(
-        "INSERT OR REPLACE INTO indexed_files (path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, last_model, last_msg_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT OR REPLACE INTO indexed_files (path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, next_tool_seq, last_model, last_msg_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         [
             sql.text(state.path),
             sql.text(state.harness.as_str()),
@@ -183,6 +251,7 @@ pub fn upsert_file_state(state: aglog.domain.FileState) needs { sql.Db } fails {
             sql.int(state.inode.to_i64()),
             sql.int(state.byte_offset.to_i64()),
             sql.int(state.next_seq.to_i64()),
+            sql.int(state.next_tool_seq.to_i64()),
             sql.text(state.last_model),
             sql.text(state.last_msg_key),
         ],
@@ -320,6 +389,93 @@ pub fn insert_messages(
                 sql.text(m.external_id),
             ],
         )?
+    }
+}
+
+/// Insert normalized tool calls starting at `start_seq`.
+pub fn insert_tool_calls(
+    session_id: str,
+    start_seq: u64,
+    calls: [aglog.domain.ParsedToolCall],
+) needs { sql.Db } fails { sql.Error } {
+    for i in 0..calls.len {
+        let c = calls[i]
+        let seq = start_seq + i
+        let summary = aglog.normalize.single_line_snippet(c.arg_summary, 160)
+        let side: i64 = if c.is_sidechain { 1 } else { 0 }
+        let _ = sql.exec(
+            "INSERT INTO tool_calls (session_id, call_seq, call_id, tool_name, tool_category, arg_summary, status, timestamp, is_sidechain) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'pending', ?7, ?8)",
+            [
+                sql.text(session_id),
+                sql.int(seq.to_i64()),
+                sql.text(c.call_id),
+                sql.text(c.tool_name),
+                sql.text(c.tool_category.as_str()),
+                sql.text(summary),
+                sql.text(c.timestamp),
+                sql.int(side),
+            ],
+        )?
+    }
+}
+
+/// Apply normalized tool completion or failure results by `call_id`, or FIFO oldest pending row when empty.
+pub fn apply_tool_results(
+    session_id: str,
+    results: [aglog.domain.ParsedToolResult],
+) needs { sql.Db } fails { sql.Error } {
+    for r in results {
+        let excerpt = if r.error_excerpt.is_empty() {
+            ""
+        } else {
+            aglog.normalize.truncate_chars(r.error_excerpt.trim(), 497)
+        }
+        let bigrams = if excerpt.is_empty() {
+            ""
+        } else {
+            aglog.normalize.cjk_bigrams(excerpt)
+        }
+        let ec_val = match r.exit_code {
+            .Some(ec) => sql.int(ec),
+            .None => sql.null(),
+        }
+        if !r.call_id.is_empty() {
+            let _ = sql.exec(
+                "UPDATE tool_calls SET status = ?3, exit_code = ?4, error_excerpt = ?5, error_cjk_bigrams = ?6 WHERE session_id = ?1 AND call_id = ?2",
+                [
+                    sql.text(session_id),
+                    sql.text(r.call_id),
+                    sql.text(r.status.as_str()),
+                    ec_val,
+                    sql.text(excerpt),
+                    sql.text(bigrams),
+                ],
+            )?
+        } else {
+            let pending_id = if r.status is .Running {
+                sql.scalar_opt<i64>(
+                    "SELECT id FROM tool_calls WHERE session_id = ?1 AND status = 'pending' ORDER BY call_seq ASC LIMIT 1",
+                    [sql.text(session_id)],
+                )?
+            } else {
+                sql.scalar_opt<i64>(
+                    "SELECT id FROM tool_calls WHERE session_id = ?1 AND status IN ('pending', 'running') ORDER BY call_seq ASC LIMIT 1",
+                    [sql.text(session_id)],
+                )?
+            }
+            if pending_id is .Some(row_id) {
+                let _ = sql.exec(
+                    "UPDATE tool_calls SET status = ?2, exit_code = ?3, error_excerpt = ?4, error_cjk_bigrams = ?5 WHERE id = ?1",
+                    [
+                        sql.int(row_id),
+                        sql.text(r.status.as_str()),
+                        ec_val,
+                        sql.text(excerpt),
+                        sql.text(bigrams),
+                    ],
+                )?
+            }
+        }
     }
 }
 

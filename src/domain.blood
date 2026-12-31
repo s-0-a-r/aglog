@@ -110,6 +110,84 @@ pub struct SourceFile {
     pub inode: u64 = 0,
 }
 
+/// Normalized tool category used for cross-harness analytics.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ToolCategory {
+    Shell,
+    FileRead,
+    FileWrite,
+    Search,
+    Mcp,
+    Agent,
+    Other,
+}
+
+pub fn ToolCategory.as_str(c: ToolCategory) -> str {
+    match c {
+        .Shell => "shell",
+        .FileRead => "file_read",
+        .FileWrite => "file_write",
+        .Search => "search",
+        .Mcp => "mcp",
+        .Agent => "agent",
+        .Other => "other",
+    }
+}
+
+/// Map a raw harness tool name into one of the seven normalized categories.
+pub fn classify_tool_category(name: str) -> ToolCategory {
+    if name.starts_with("mcp__") || name.starts_with("mcp_") || name == "ToolSearch" {
+        return .Mcp
+    }
+    match name {
+        "Bash" | "exec" | "run_command" | "shell" | "shell_command" | "command_status" | "send_command_input" => .Shell,
+        "Read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" | "list_dir" | "NotebookRead" | "LS" => .FileRead,
+        "Edit" | "MultiEdit" | "Write" | "NotebookEdit" | "edit_file" | "write_file" | "replace_file_content" | "multi_replace_file_content" | "apply_patch" => .FileWrite,
+        "Grep" | "Glob" | "WebSearch" | "WebFetch" | "search_web" | "grep_search" | "find_by_name" | "read_url_content" => .Search,
+        "Agent" | "Task" | "TaskCreate" | "TaskUpdate" | "TaskList" | "TaskGet" | "invoke_subagent" | "define_subagent" | "manage_subagents" | "send_message" | "swarm" | "run_workflow" | "delegate_task" => .Agent,
+        _ => .Other,
+    }
+}
+
+/// Lifecycle status of a tracked tool invocation.
+@derive(Copy, Eq, Ord, Hash, Show, std.Json)
+pub enum ToolStatus {
+    Pending,
+    Ok,
+    Error,
+    Running,
+}
+
+pub fn ToolStatus.as_str(s: ToolStatus) -> str {
+    match s {
+        .Pending => "pending",
+        .Ok => "ok",
+        .Error => "error",
+        .Running => "running",
+    }
+}
+
+/// One normalized tool invocation extracted from a log line.
+@derive(Eq, Show)
+pub struct ParsedToolCall {
+    pub call_id: str = "",
+    pub tool_name: str,
+    pub tool_category: ToolCategory = .Other,
+    pub arg_summary: str = "",
+    pub timestamp: str = "",
+    pub is_sidechain: bool = false,
+}
+
+/// One normalized tool completion or failure extracted from a log line.
+@derive(Eq, Show)
+pub struct ParsedToolResult {
+    pub call_id: str = "",
+    pub status: ToolStatus,
+    pub exit_code: Option<i64> = .None,
+    pub error_excerpt: str = "",
+    pub timestamp: str = "",
+}
+
 /// Persisted incremental cursor state for one indexed source file.
 @derive(Eq, Show)
 pub struct FileState {
@@ -121,6 +199,7 @@ pub struct FileState {
     pub inode: u64 = 0,
     pub byte_offset: ByteOffset,
     pub next_seq: MessageSeq = 0,
+    pub next_tool_seq: MessageSeq = 0,
     pub last_model: str = "",
     pub last_msg_key: str = "",
 }
@@ -226,9 +305,11 @@ pub struct ParsedMessage {
 pub enum ParseEvent {
     Skip,
     SessionMeta(SessionPatch),
-    Message {
-        msg: ParsedMessage,
+    Record {
         meta: SessionPatch,
+        msg: Option<ParsedMessage> = .None,
+        tool_calls: Vec<ParsedToolCall> = [],
+        tool_results: Vec<ParsedToolResult> = [],
     },
 }
 
@@ -247,6 +328,7 @@ pub struct IndexReport {
     pub reindexed_files: u64 = 0,
     pub skipped_files: u64 = 0,
     pub indexed_messages: u64 = 0,
+    pub indexed_tool_calls: u64 = 0,
     pub failed_files: u64 = 0,
     pub elapsed_ms: u64 = 0,
 }

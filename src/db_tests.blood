@@ -38,12 +38,47 @@ pub fn dump_sessions() -> Vec<SessionSnapshot> needs { sql.Db } fails { sql.Erro
     )?
 }
 
+/// Deterministic tool-call snapshot used by verification tests.
+@derive(sql.Row, Eq, Show)
+pub struct ToolCallSnapshot {
+    pub session_id: str,
+    pub call_seq: i64,
+    pub call_id: str,
+    pub tool_name: str,
+    pub tool_category: str,
+    pub arg_summary: str,
+    pub status: str,
+    pub exit_code: Option<i64>,
+    pub error_excerpt: str,
+    pub is_sidechain: i64,
+}
+
 /// Return all messages ordered deterministically by `(session_id, seq)`.
 pub fn dump_messages() -> Vec<MessageSnapshot> needs { sql.Db } fails { sql.Error } {
     sql.query_as<MessageSnapshot>(
         "SELECT session_id, seq, role, content, model, is_sidechain FROM messages ORDER BY session_id ASC, seq ASC",
         [],
     )?
+}
+
+/// Return all tool calls ordered deterministically by `(session_id, call_seq)`.
+pub fn dump_tool_calls() -> Vec<ToolCallSnapshot> needs { sql.Db } fails { sql.Error } {
+    sql.query_as<ToolCallSnapshot>(
+        "SELECT session_id, call_seq, call_id, tool_name, tool_category, arg_summary, status, exit_code, error_excerpt, is_sidechain FROM tool_calls ORDER BY session_id ASC, call_seq ASC",
+        [],
+    )?
+}
+
+/// Count matching rows in `tool_errors_fts` for a Japanese or English query.
+pub fn count_tool_error_fts(query: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    let .Some(fts_query) = aglog.normalize.build_fts_query(query) else {
+        return 0
+    }
+    let cnt = sql.scalar_opt<i64>(
+        "SELECT COUNT(*) FROM tool_calls t JOIN tool_errors_fts f ON t.id = f.rowid WHERE tool_errors_fts MATCH ?1",
+        [sql.text(fts_query)],
+    )? ?? 0
+    std.num.max(cnt, 0i64).to_u64()
 }
 
 test "init_schema is idempotent and FTS5 searches Japanese, English, mixed queries, and deletes cleanly" {
@@ -84,6 +119,111 @@ test "init_schema is idempotent and FTS5 searches Japanese, English, mixed queri
         assert aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 10 })?.hits.is_empty()
         assert dump_sessions()?.is_empty()
         assert dump_messages()?.is_empty()
+        assert dump_tool_calls()?.is_empty()
+    }
+}
+
+test "V1 to V2 migration resets stale cursors and tool_errors_fts indexes only errors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let v1_only: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "initial_aglog_schema", up: SCHEMA_V1 },
+        ]
+        let _ = sql.migrate(v1_only.view_of())?
+        apply_session_update("old-s1", .Claude, "/p/old.jsonl", aglog.domain.SessionPatch { cwd: .Some("/old") }, 1)?
+        insert_messages("old-s1", 0, [aglog.domain.ParsedMessage { role: .User, content: "old msg" }])?
+        let _ = sql.exec(
+            "INSERT INTO indexed_files (path, harness, session_id, mtime_ns, size, inode, byte_offset, next_seq, last_model, last_msg_key) VALUES (?1, 'claude', 'old-s1', 1, 10, 0, 10, 1, '', '')",
+            [sql.text("/p/old.jsonl")],
+        )?
+
+        init_schema()?
+        assert dump_sessions()?.is_empty()
+        assert dump_messages()?.is_empty()
+        assert get_file_state("/p/old.jsonl")? is .None
+
+        apply_session_update("s1", .Claude, "/p/s1.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        insert_tool_calls("s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "cargo test", timestamp: "2026-12-31T00:00:01Z" },
+            aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "blood test", timestamp: "2026-12-31T00:00:02Z" },
+        ])?
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Error, exit_code: .Some(2), error_excerpt: "コンパイル失敗 permission denied" },
+        ])?
+
+        let snaps = dump_tool_calls()?
+        assert snaps.len() == 2
+        assert snaps[0].status == "ok" && snaps[0].exit_code == .Some(0) && snaps[0].error_excerpt.is_empty()
+        assert snaps[1].status == "error" && snaps[1].exit_code == .Some(2)
+        assert count_tool_error_fts("コンパイル失敗")? == 1
+        assert count_tool_error_fts("permission")? == 1
+
+        delete_file_and_session("/p/s1.jsonl", "s1")?
+        assert dump_tool_calls()?.is_empty()
+        assert count_tool_error_fts("コンパイル失敗")? == 0
+
+        apply_session_update("s2", .Agy, "/p/s2.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        insert_tool_calls("s2", 0, [
+            aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 1", timestamp: "2026-12-31T01:00:00Z" },
+            aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 2", timestamp: "2026-12-31T01:00:01Z" },
+        ])?
+        apply_tool_results("s2", [
+            aglog.domain.ParsedToolResult { call_id: "", status: .Running },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Ok, exit_code: .Some(0) },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Running },
+            aglog.domain.ParsedToolResult { call_id: "", status: .Error, exit_code: .Some(1), error_excerpt: "running transition error" },
+        ])?
+        let agy_snaps = dump_tool_calls()?
+        assert agy_snaps.len() == 2
+        assert agy_snaps[0].status == "ok" && agy_snaps[0].exit_code == .Some(0)
+        assert agy_snaps[1].status == "error" && agy_snaps[1].exit_code == .Some(1)
+        assert count_tool_error_fts("transition")? == 1
+    }
+}
+
+test "tool_errors_fts preserves shared tokens across error updates and clears on ok" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        init_schema()?
+        apply_session_update("s1", .Claude, "/p/s1.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        insert_tool_calls("s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "test", timestamp: "2026-12-31T00:00:01Z" },
+        ])?
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha beta コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("beta")? == 1
+        assert count_tool_error_fts("コンパイル失敗")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("beta")? == 0
+        assert count_tool_error_fts("gamma")? == 1
+        assert count_tool_error_fts("コンパイル失敗")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
+        ])?
+        assert count_tool_error_fts("alpha")? == 1
+        assert count_tool_error_fts("gamma")? == 1
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
+        ])?
+        assert count_tool_error_fts("alpha")? == 0
+        assert count_tool_error_fts("gamma")? == 0
+        assert count_tool_error_fts("コンパイル失敗")? == 0
+
+        apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(2), error_excerpt: "clear check 失敗" },
+        ])?
+        assert count_tool_error_fts("clear")? == 1
+        clear_all()?
+        assert dump_tool_calls()?.is_empty()
+        assert count_tool_error_fts("clear")? == 0
+        assert count_tool_error_fts("失敗")? == 0
     }
 }
 

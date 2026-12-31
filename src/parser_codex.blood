@@ -1,7 +1,7 @@
 /// Fast-skip JSONL parser for Codex rollout sessions and `session_index.jsonl`.
 namespace aglog.parser.codex
 
-/// Line-level classification used to skip tool outputs and reasoning with zero allocations.
+/// Line-level classification for Codex messages, metadata, and tool events.
 @derive(Copy, Eq, Show)
 pub enum LineKind {
     Skip,
@@ -12,6 +12,8 @@ pub enum LineKind {
     ItemCompletedUser,
     AssistantMessage,
     TokenCount,
+    ToolCall,
+    ToolOutput,
 }
 
 /// Per-file parser state tracking the active model reported by `turn_context`.
@@ -67,8 +69,17 @@ priv fn classify_response_payload(p: std.json.Cursor) -> LineKind fails { std.js
     let iter = p
     while iter.next_field()? is .Some(f) {
         if f.key_eq("type") {
-            if f.value.kind()? is .Str && aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "message") {
-                is_message = true
+            if f.value.kind()? is .Str {
+                let tr = f.value.as_str_raw()?
+                if aglog.jsonl.bytes_eq(tr, "custom_tool_call") || aglog.jsonl.bytes_eq(tr, "function_call") {
+                    return .ToolCall
+                } else if aglog.jsonl.bytes_eq(tr, "custom_tool_call_output") || aglog.jsonl.bytes_eq(tr, "function_call_output") {
+                    return .ToolOutput
+                } else if aglog.jsonl.bytes_eq(tr, "message") {
+                    is_message = true
+                } else {
+                    return .Skip
+                }
             } else {
                 return .Skip
             }
@@ -206,6 +217,956 @@ pub fn session_id_for_path(path: str, meta_id: str) -> str {
     stem
 }
 
+priv fn parse_signed_prefix(s: str, start: u64) -> Option<i64> {
+    let bs: [u8] = s
+    let n = bs.len
+    let i = start
+    while i < n && (bs[i] == 32u8 || bs[i] == 9u8) {
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let neg = false
+    if bs[i] == 45u8 {
+        neg = true
+        i += 1
+    }
+    let saw_digit = false
+    let acc: i64 = 0
+    while i < n && bs[i] >= 48u8 && bs[i] <= 57u8 {
+        saw_digit = true
+        acc = acc.saturating_mul(10).saturating_add((bs[i] - 48u8).to_i64())
+        i += 1
+    }
+    if !saw_digit {
+        return .None
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+priv fn parse_exit_code_from_text(text: str) -> Option<i64> {
+    let head = aglog.normalize.truncate_chars(text, 400)
+    if std.text.find_sub_in(head, 0, head.len(), "Exit code: ") is .Some(at) {
+        if parse_signed_prefix(head, at + 11) is .Some(ec) {
+            return .Some(ec)
+        }
+    }
+    if std.text.find_sub_in(head, 0, head.len(), "Process exited with code ") is .Some(at) {
+        return parse_signed_prefix(head, at + 25)
+    }
+    .None
+}
+
+priv fn summarize_codex_arg_json(bs: [u8]) -> Option<str> fails { std.json.Bad } {
+    let keys: Vec<str> = ["command", "cmd", "path", "file_path", "query", "cell_id"]
+    let c = std.json.Cursor.new(bs)
+    if !(c.kind()? is .Object) {
+        return .None
+    }
+    for k in keys {
+        if c.opt_field(k)? is .Some(vc) {
+            if vc.kind()? is .Str {
+                let v = vc.as_str()?
+                if !v.is_empty() {
+                    return .Some(aglog.normalize.single_line_snippet(v, 160))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn summarize_codex_arg(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("{") {
+        let bs: [u8] = trimmed
+        if (try summarize_codex_arg_json(bs)) is .Ok(.Some(s)) {
+            return s
+        }
+    }
+    aglog.normalize.single_line_snippet(trimmed, 160)
+}
+
+priv fn extract_output_text(out_c: std.json.Cursor) -> str fails { std.json.Bad } {
+    match out_c.kind()? {
+        .Str => out_c.as_str()?,
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let iter = out_c
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let text_val: Option<str> = .None
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("text") && f.value.kind()? is .Str {
+                            text_val = .Some(f.value.as_str()?)
+                            break
+                        }
+                    }
+                    if text_val is .Some(t) {
+                        if !t.is_empty() {
+                            if !out.is_empty() {
+                                out.push_byte(10u8)
+                            }
+                            out.push_str(t)
+                        }
+                    }
+                }
+            }
+            std.bytes.Bytes.into_str_lossy(move out)
+        }
+        _ => "",
+    }
+}
+
+priv fn raw_starts_with_at(hay: [u8], pos: u64, prefix: [u8]) -> bool {
+    if pos > hay.len || hay.len - pos < prefix.len {
+        return false
+    }
+    for i in 0..prefix.len {
+        if hay[pos + i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn raw_starts_with(hay: [u8], prefix: [u8]) -> bool {
+    raw_starts_with_at(hay, 0, prefix)
+}
+
+priv fn raw_find_from(hay: [u8], start: u64, end: u64, needle: [u8]) -> Option<u64> {
+    let lim = if end < hay.len { end } else { hay.len }
+    if start > lim {
+        return .None
+    }
+    if needle.len == 0 {
+        return .Some(start)
+    }
+    if lim - start < needle.len {
+        return .None
+    }
+    let last_start = lim - needle.len + 1
+    for i in start..last_start {
+        let matched = for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn raw_slice_eq(hay: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    if end < start || end > hay.len || end - start != lit.len {
+        return false
+    }
+    for i in 0..lit.len {
+        if hay[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_fast_header_only(raw: [u8]) -> bool {
+    if !raw_starts_with(raw, b"Script completed") {
+        return false
+    }
+    match find_script_output_body(raw, 0, raw.len) {
+        .Some(body_start) => skip_esc_ws(raw, body_start, raw.len) == raw.len,
+        .None => false,
+    }
+}
+
+priv fn is_fast_running(raw: [u8]) -> bool {
+    raw_starts_with(raw, b"Script running with cell ID ")
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
+priv fn is_surrogate_hex(h0: u8, h1: u8) -> bool {
+    (h0 == 100u8 || h0 == 68u8)
+        && (h1 == 56u8
+            || h1 == 57u8
+            || (h1 >= 97u8 && h1 <= 102u8)
+            || (h1 >= 65u8 && h1 <= 70u8))
+}
+
+priv fn find_script_output_body(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    let j = start
+    while j < end {
+        if raw[j] == 92u8 {
+            if j + 1 >= end {
+                return .None
+            }
+            let nxt = raw[j + 1]
+            let marker_len: u64 = if nxt == 114u8 && j + 15 <= end && raw_starts_with_at(raw, j, b"\\r\\nOutput:\\r\\n") {
+                15
+            } else if nxt == 110u8 && j + 11 <= end && raw_starts_with_at(raw, j, b"\\nOutput:\\n") {
+                11
+            } else {
+                0
+            }
+            if marker_len > 0 {
+                if raw_find_from(raw, start, j, b"Exit code: ") is .Some(_)
+                    || raw_find_from(raw, start, j, b"Process exited with code ") is .Some(_)
+                {
+                    return .None
+                }
+                return .Some(j + marker_len)
+            }
+            if nxt == 117u8 {
+                return .None
+            }
+            j += 2
+        } else {
+            j += 1
+        }
+    }
+    .None
+}
+
+priv fn skip_esc_ws(raw: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end {
+        let b = raw[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            i += 1
+        } else if b == 92u8 && i + 1 < end && (raw[i + 1] == 110u8 || raw[i + 1] == 114u8 || raw[i + 1] == 116u8) {
+            i += 2
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn skip_esc_str(raw: [u8], start: u64, end: u64) -> Option<u64> {
+    if start + 1 >= end || raw[start] != 92u8 || raw[start + 1] != 34u8 {
+        return .None
+    }
+    let i = start + 2
+    while i < end {
+        if raw[i] < 32u8 || raw[i] == 34u8 {
+            return .None
+        }
+        if raw[i] == 92u8 {
+            if i + 1 >= end {
+                return .None
+            }
+            let nxt = raw[i + 1]
+            if nxt == 34u8 {
+                return .Some(i + 2)
+            } else if nxt == 92u8 {
+                i += 2
+                if i >= end {
+                    return .None
+                }
+                let c = raw[i]
+                if c == 92u8 {
+                    if i + 1 >= end || (raw[i + 1] != 34u8 && raw[i + 1] != 92u8) {
+                        return .None
+                    }
+                    i += 2
+                } else if c == 47u8 || c == 98u8 || c == 102u8 || c == 110u8 || c == 114u8 || c == 116u8 {
+                    i += 1
+                } else if c == 117u8 {
+                    if i + 5 > end
+                        || !is_hex_digit(raw[i + 1])
+                        || !is_hex_digit(raw[i + 2])
+                        || !is_hex_digit(raw[i + 3])
+                        || !is_hex_digit(raw[i + 4])
+                        || is_surrogate_hex(raw[i + 1], raw[i + 2])
+                    {
+                        return .None
+                    }
+                    i += 5
+                } else {
+                    return .None
+                }
+            } else if nxt == 47u8 {
+                i += 2
+            } else if nxt == 117u8 {
+                if i + 6 > end
+                    || !is_hex_digit(raw[i + 2])
+                    || !is_hex_digit(raw[i + 3])
+                    || !is_hex_digit(raw[i + 4])
+                    || !is_hex_digit(raw[i + 5])
+                    || is_surrogate_hex(raw[i + 2], raw[i + 3])
+                {
+                    return .None
+                }
+                if raw[i + 2] == 48u8 && raw[i + 3] == 48u8 {
+                    if raw[i + 4] == 48u8 || raw[i + 4] == 49u8 {
+                        return .None
+                    }
+                    if (raw[i + 4] == 50u8 && raw[i + 5] == 50u8)
+                        || (raw[i + 4] == 53u8 && (raw[i + 5] == 99u8 || raw[i + 5] == 67u8))
+                    {
+                        return .None
+                    }
+                }
+                i += 6
+            } else {
+                return .None
+            }
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn read_esc_simple_str(raw: [u8], start: u64, end: u64) -> Option<(u64, u64, u64)> {
+    if start + 1 >= end || raw[start] != 92u8 || raw[start + 1] != 34u8 {
+        return .None
+    }
+    let val_start = start + 2
+    let i = val_start
+    while i < end {
+        if raw[i] < 32u8 || raw[i] == 34u8 {
+            return .None
+        }
+        if raw[i] == 92u8 {
+            if i + 1 < end && raw[i + 1] == 34u8 {
+                return .Some((val_start, i, i + 2))
+            }
+            return .None
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_esc_prim(raw: [u8], start: u64, end: u64) -> Option<(u64, u64)> {
+    if start >= end {
+        return .None
+    }
+    if start + 4 <= end && raw_starts_with_at(raw, start, b"true") {
+        return .Some((start, start + 4))
+    }
+    if start + 5 <= end && raw_starts_with_at(raw, start, b"false") {
+        return .Some((start, start + 5))
+    }
+    if start + 4 <= end && raw_starts_with_at(raw, start, b"null") {
+        return .Some((start, start + 4))
+    }
+    let i = start
+    if raw[i] == 45u8 {
+        i += 1
+        if i >= end {
+            return .None
+        }
+    }
+    if raw[i] == 48u8 {
+        i += 1
+        if i < end && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            return .None
+        }
+    } else if raw[i] >= 49u8 && raw[i] <= 57u8 {
+        while i < end && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            i += 1
+        }
+    } else {
+        return .None
+    }
+    if i < end && raw[i] == 46u8 {
+        i += 1
+        let frac_start = i
+        while i < end && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            i += 1
+        }
+        if i == frac_start {
+            return .None
+        }
+    }
+    if i < end && (raw[i] == 101u8 || raw[i] == 69u8) {
+        i += 1
+        if i < end && (raw[i] == 43u8 || raw[i] == 45u8) {
+            i += 1
+        }
+        let exp_start = i
+        while i < end && raw[i] >= 48u8 && raw[i] <= 57u8 {
+            i += 1
+        }
+        if i == exp_start {
+            return .None
+        }
+    }
+    .Some((start, i))
+}
+
+priv fn scan_esc_obj(raw: [u8], start: u64, end: u64, allow_unwrap: bool) -> Option<(bool, u64)> {
+    if start >= end || raw[start] != 123u8 {
+        return .None
+    }
+    let i = skip_esc_ws(raw, start + 1, end)
+    if i < end && raw[i] == 125u8 {
+        return .Some((false, i + 1))
+    }
+    let saw_exit_zero = false
+    let saw_status = false
+    let is_fulfilled = false
+    let saw_value = false
+    let unwrapped_ok = false
+    let has_value_obj = false
+    while i < end {
+        i = skip_esc_ws(raw, i, end)
+        let .Some((ks, ke, next_i)) = read_esc_simple_str(raw, i, end) else {
+            return .None
+        }
+        i = skip_esc_ws(raw, next_i, end)
+        if i >= end || raw[i] != 58u8 {
+            return .None
+        }
+        i = skip_esc_ws(raw, i + 1, end)
+        if i >= end {
+            return .None
+        }
+        if raw_slice_eq(raw, ks, ke, b"exit_code") {
+            let .Some((vs, ve)) = skip_esc_prim(raw, i, end) else {
+                return .None
+            }
+            if !raw_slice_eq(raw, vs, ve, b"0") {
+                return .None
+            }
+            saw_exit_zero = true
+            i = ve
+        } else if raw_slice_eq(raw, ks, ke, b"isError") {
+            let .Some((vs, ve)) = skip_esc_prim(raw, i, end) else {
+                return .None
+            }
+            if !raw_slice_eq(raw, vs, ve, b"false") {
+                return .None
+            }
+            i = ve
+        } else if raw_slice_eq(raw, ks, ke, b"status") {
+            if saw_status {
+                return .None
+            }
+            saw_status = true
+            let .Some((vs, ve, after_s)) = read_esc_simple_str(raw, i, end) else {
+                return .None
+            }
+            if raw_slice_eq(raw, vs, ve, b"error")
+                || raw_slice_eq(raw, vs, ve, b"failed")
+                || raw_slice_eq(raw, vs, ve, b"rejected")
+            {
+                return .None
+            }
+            is_fulfilled = raw_slice_eq(raw, vs, ve, b"fulfilled")
+            i = after_s
+        } else if raw_slice_eq(raw, ks, ke, b"value") {
+            if saw_value {
+                return .None
+            }
+            saw_value = true
+            if allow_unwrap && raw[i] == 123u8 {
+                let .Some((sub_ok, after_obj)) = scan_esc_obj(raw, i, end, false) else {
+                    return .None
+                }
+                unwrapped_ok = sub_ok
+                has_value_obj = true
+                i = after_obj
+            } else if i + 1 < end && raw[i] == 92u8 && raw[i + 1] == 34u8 {
+                let .Some(after_s) = skip_esc_str(raw, i, end) else {
+                    return .None
+                }
+                i = after_s
+            } else {
+                let .Some((_vs, ve)) = skip_esc_prim(raw, i, end) else {
+                    return .None
+                }
+                i = ve
+            }
+        } else if i + 1 < end && raw[i] == 92u8 && raw[i + 1] == 34u8 {
+            let .Some(after_s) = skip_esc_str(raw, i, end) else {
+                return .None
+            }
+            i = after_s
+        } else {
+            let .Some((_vs, ve)) = skip_esc_prim(raw, i, end) else {
+                return .None
+            }
+            i = ve
+        }
+        i = skip_esc_ws(raw, i, end)
+        if i >= end {
+            return .None
+        }
+        if raw[i] == 44u8 {
+            i += 1
+            continue
+        }
+        if raw[i] == 125u8 {
+            let ok = if has_value_obj { is_fulfilled && unwrapped_ok } else { saw_exit_zero }
+            return .Some((ok, i + 1))
+        }
+        return .None
+    }
+    .None
+}
+
+/// Zero-allocation check for Codex JSON tool outputs (optionally prefixed with `Script completed...\nOutput:\n`) whose top-level or fulfilled value reports `exit_code: 0`.
+pub fn is_fast_exit_zero(raw: [u8]) -> bool {
+    let end = raw.len
+    let i = skip_esc_ws(raw, 0, end)
+    if raw_starts_with_at(raw, i, b"Script completed") {
+        let .Some(body_start) = find_script_output_body(raw, i, end) else {
+            return false
+        }
+        i = skip_esc_ws(raw, body_start, end)
+    }
+    let .Some((ok, next_i)) = scan_esc_obj(raw, i, end, true) else {
+        return false
+    }
+    ok && skip_esc_ws(raw, next_i, end) == end
+}
+
+priv fn opt_str_field(jo: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(vc) = jo.opt_field(key)? else {
+        return .None
+    }
+    if vc.kind()? is .Str {
+        .Some(vc.as_str()?)
+    } else {
+        .None
+    }
+}
+
+priv fn opt_str_raw_field(jo: std.json.Cursor, key: str) -> Option<[u8]> fails { std.json.Bad } {
+    let .Some(vc) = jo.opt_field(key)? else {
+        return .None
+    }
+    if vc.kind()? is .Str {
+        .Some(vc.as_str_raw()?)
+    } else {
+        .None
+    }
+}
+
+priv fn opt_i64_field(jo: std.json.Cursor, key: str) -> Option<i64> fails { std.json.Bad } {
+    let .Some(vc) = jo.opt_field(key)? else {
+        return .None
+    }
+    if vc.kind()? is .Number {
+        match try vc.as_i64() {
+            .Ok(n) => .Some(n),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+priv fn opt_bool_field(jo: std.json.Cursor, key: str) -> Option<bool> fails { std.json.Bad } {
+    let .Some(vc) = jo.opt_field(key)? else {
+        return .None
+    }
+    if vc.kind()? is .Bool {
+        .Some(vc.as_bool()?)
+    } else {
+        .None
+    }
+}
+
+priv fn non_empty_trimmed(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => {
+            let t = s.trim()
+            if t.is_empty() { .None } else { .Some(t) }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_codex_json_object(
+    jo: std.json.Cursor,
+    fallback_text: str,
+    call_id: str,
+    ts: str,
+) -> Option<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
+    if !(jo.kind()? is .Object) {
+        return .None
+    }
+    let status_raw = opt_str_raw_field(jo, "status")?
+    if status_raw is .Some(sr) {
+        if aglog.jsonl.bytes_eq(sr, "fulfilled") {
+            if jo.opt_field("value")? is .Some(val_c) {
+                if val_c.kind()? is .Object {
+                    return parse_codex_json_object(val_c, fallback_text, call_id, ts)?
+                }
+            }
+        } else if aglog.jsonl.bytes_eq(sr, "rejected") {
+            let reason = match non_empty_trimmed(opt_str_field(jo, "reason")?) {
+                .Some(s) => s,
+                .None => match non_empty_trimmed(opt_str_field(jo, "error")?) {
+                    .Some(s) => s,
+                    .None => match non_empty_trimmed(.Some(fallback_text.clone())) {
+                        .Some(s) => s,
+                        .None => "script rejected",
+                    },
+                },
+            }
+            return .Some(aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Error,
+                exit_code: .None,
+                error_excerpt: aglog.normalize.truncate_chars(reason, 497),
+                timestamp: ts.clone(),
+            })
+        }
+    }
+    let ec: Option<i64> = match opt_i64_field(jo, "exit_code")? {
+        .Some(code) => .Some(code),
+        .None => match jo.opt_field("metadata")? {
+            .Some(mc) => if mc.kind()? is .Object {
+                opt_i64_field(mc, "exit_code")?
+            } else {
+                .None
+            },
+            .None => .None,
+        },
+    }
+    let is_err = opt_bool_field(jo, "isError")? ?? false
+    let status_err = match status_raw {
+        .Some(sr) => aglog.jsonl.bytes_eq(sr, "error") || aglog.jsonl.bytes_eq(sr, "failed"),
+        .None => false,
+    }
+    if ec is .Some(code) {
+        if code == 0 && !is_err && !status_err {
+            return .Some(aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Ok,
+                exit_code: .Some(0),
+                error_excerpt: "",
+                timestamp: ts.clone(),
+            })
+        }
+        let body = match non_empty_trimmed(opt_str_field(jo, "error")?) {
+            .Some(s) => s,
+            .None => match non_empty_trimmed(opt_str_field(jo, "output")?) {
+                .Some(s) => s,
+                .None => {
+                    let content_text = match jo.opt_field("content")? {
+                        .Some(cc) => extract_output_text(cc)?,
+                        .None => "",
+                    }
+                    match non_empty_trimmed(.Some(content_text)) {
+                        .Some(s) => s,
+                        .None => if code != 0 {
+                            "exit code $code"
+                        } else {
+                            match non_empty_trimmed(.Some(fallback_text.clone())) {
+                                .Some(s) => s,
+                                .None => "tool error",
+                            }
+                        },
+                    }
+                }
+            },
+        }
+        return .Some(aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: .Some(code),
+            error_excerpt: aglog.normalize.truncate_chars(body, 497),
+            timestamp: ts.clone(),
+        })
+    }
+    if is_err || status_err {
+        let body = match non_empty_trimmed(opt_str_field(jo, "error")?) {
+            .Some(s) => s,
+            .None => match non_empty_trimmed(opt_str_field(jo, "output")?) {
+                .Some(s) => s,
+                .None => {
+                    let content_text = match jo.opt_field("content")? {
+                        .Some(cc) => extract_output_text(cc)?,
+                        .None => "",
+                    }
+                    match non_empty_trimmed(.Some(content_text)) {
+                        .Some(s) => s,
+                        .None => match non_empty_trimmed(.Some(fallback_text.clone())) {
+                            .Some(s) => s,
+                            .None => "tool error",
+                        },
+                    }
+                }
+            },
+        }
+        return .Some(aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: ec,
+            error_excerpt: aglog.normalize.truncate_chars(body, 497),
+            timestamp: ts.clone(),
+        })
+    }
+    .Some(aglog.domain.ParsedToolResult {
+        call_id: call_id.clone(),
+        status: .Ok,
+        exit_code: .None,
+        error_excerpt: "",
+        timestamp: ts.clone(),
+    })
+}
+
+priv fn parse_codex_output_json(
+    bs: [u8],
+    trimmed: str,
+    call_id: str,
+    ts: str,
+) -> Option<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
+    parse_codex_json_object(std.json.Cursor.new(bs), trimmed, call_id, ts)?
+}
+
+priv fn parse_codex_output(raw: str, call_id: str, ts: str) -> aglog.domain.ParsedToolResult {
+    let trimmed = raw.trim()
+    if trimmed.starts_with("Script failed") || trimmed.starts_with("Script error:") {
+        return aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Error,
+            exit_code: .None,
+            error_excerpt: aglog.normalize.truncate_chars(trimmed, 497),
+            timestamp: ts.clone(),
+        }
+    }
+    if trimmed.starts_with("Script running with cell ID ") {
+        return aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Running,
+            exit_code: .None,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        }
+    }
+    let crlf_pos = std.text.find_sub_in(trimmed, 0, trimmed.len(), "\r\nOutput:\r\n")
+    let lf_pos = std.text.find_sub_in(trimmed, 0, trimmed.len(), "\nOutput:\n")
+    let (header, payload) = match (crlf_pos, lf_pos) {
+        (.Some(cp), .Some(lp)) => if cp <= lp {
+            (trimmed[0..cp].trim(), trimmed[(cp + 11)..trimmed.len()].trim())
+        } else {
+            (trimmed[0..lp].trim(), trimmed[(lp + 9)..trimmed.len()].trim())
+        },
+        (.Some(cp), .None) => (trimmed[0..cp].trim(), trimmed[(cp + 11)..trimmed.len()].trim()),
+        (.None, .Some(lp)) => (trimmed[0..lp].trim(), trimmed[(lp + 9)..trimmed.len()].trim()),
+        (.None, .None) => if trimmed.ends_with("\r\nOutput:") {
+            (trimmed[0..(trimmed.len() - 9)].trim(), "")
+        } else if trimmed.ends_with("\nOutput:") {
+            (trimmed[0..(trimmed.len() - 8)].trim(), "")
+        } else {
+            ("", trimmed)
+        },
+    }
+    if !header.is_empty() {
+        if parse_exit_code_from_text(header) is .Some(code) {
+            if code != 0 {
+                let excerpt = if !payload.is_empty() {
+                    aglog.normalize.truncate_chars(payload, 497)
+                } else {
+                    "exit code $code"
+                }
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Error,
+                    exit_code: .Some(code),
+                    error_excerpt: excerpt,
+                    timestamp: ts.clone(),
+                }
+            }
+            return aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Ok,
+                exit_code: .Some(0),
+                error_excerpt: "",
+                timestamp: ts.clone(),
+            }
+        }
+    }
+    if payload.starts_with("{") {
+        let bs: [u8] = payload
+        if (try parse_codex_output_json(bs, payload, call_id, ts)) is .Ok(.Some(res)) {
+            if payload.ends_with("}") || res.status is .Error {
+                return res
+            }
+        }
+    }
+    let ec = parse_exit_code_from_text(payload)
+    match ec {
+        .Some(code) if code != 0 => {
+            let excerpt = if !payload.is_empty() {
+                aglog.normalize.truncate_chars(payload, 497)
+            } else {
+                "exit code $code"
+            }
+            aglog.domain.ParsedToolResult {
+                call_id: call_id.clone(),
+                status: .Error,
+                exit_code: .Some(code),
+                error_excerpt: excerpt,
+                timestamp: ts.clone(),
+            }
+        }
+        _ => aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Ok,
+            exit_code: ec,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        },
+    }
+}
+
+priv fn parse_codex_output_cursor(
+    oc: std.json.Cursor,
+    call_id: str,
+    ts: str,
+) -> aglog.domain.ParsedToolResult fails { std.json.Bad } {
+    match oc.kind()? {
+        .Str => {
+            let raw = oc.as_str_raw()?
+            if raw.len == 0 {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            if is_fast_running(raw) {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Running,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            if is_fast_exit_zero(raw) {
+                return aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: .Some(0),
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+            parse_codex_output(oc.as_str()?, call_id, ts)
+        }
+        .Array => {
+            let saw_running = false
+            let saw_ok_zero = false
+            let found_err = false
+            let need_err_body = false
+            let err_exit: Option<i64> = .None
+            let err_excerpt = ""
+            let iter = oc
+            while iter.next_elem()? is .Some(elem) {
+                if elem.kind()? is .Object {
+                    let obj = elem
+                    while obj.next_field()? is .Some(f) {
+                        if f.key_eq("text") && f.value.kind()? is .Str {
+                            let raw = f.value.as_str_raw()?
+                            if raw.len == 0 || is_fast_header_only(raw) {
+                                break
+                            }
+                            if found_err {
+                                let txt = f.value.as_str()?.trim()
+                                if !txt.is_empty() {
+                                    let next_res = parse_codex_output(txt, "", "")
+                                    if next_res.status is .Error && !next_res.error_excerpt.is_empty() {
+                                        err_excerpt = next_res.error_excerpt
+                                        if err_exit is .None {
+                                            err_exit = next_res.exit_code
+                                        }
+                                    } else {
+                                        err_excerpt = aglog.normalize.truncate_chars(txt, 497)
+                                    }
+                                    need_err_body = false
+                                }
+                                break
+                            }
+                            if is_fast_running(raw) {
+                                saw_running = true
+                                break
+                            }
+                            if is_fast_exit_zero(raw) {
+                                saw_ok_zero = true
+                                break
+                            }
+                            let res = parse_codex_output(f.value.as_str()?, "", "")
+                            if res.status is .Error {
+                                found_err = true
+                                err_exit = res.exit_code
+                                err_excerpt = res.error_excerpt
+                                need_err_body = match err_exit {
+                                    .Some(ec) => err_excerpt == "exit code $ec",
+                                    .None => false,
+                                }
+                                break
+                            }
+                            if res.status is .Running {
+                                saw_running = true
+                            } else if res.exit_code == .Some(0) {
+                                saw_ok_zero = true
+                            }
+                            break
+                        }
+                    }
+                }
+                if found_err && !need_err_body {
+                    break
+                }
+            }
+            if found_err {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Error,
+                    exit_code: err_exit,
+                    error_excerpt: err_excerpt,
+                    timestamp: ts.clone(),
+                }
+            } else if saw_running {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Running,
+                    exit_code: .None,
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            } else {
+                aglog.domain.ParsedToolResult {
+                    call_id: call_id.clone(),
+                    status: .Ok,
+                    exit_code: if saw_ok_zero { .Some(0) } else { .None },
+                    error_excerpt: "",
+                    timestamp: ts.clone(),
+                }
+            }
+        }
+        _ => aglog.domain.ParsedToolResult {
+            call_id: call_id.clone(),
+            status: .Ok,
+            exit_code: .None,
+            error_excerpt: "",
+            timestamp: ts.clone(),
+        },
+    }
+}
+
 /// Parse one Codex rollout JSONL line, updating `state.current_model`.
 pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain.ParseEvent fails { std.json.Bad } {
     let kind = classify(line)?
@@ -289,13 +1250,13 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .User,
                     content: text,
                     timestamp: ts,
-                },
-                meta,
+                }),
             }
         }
         .ItemCompletedUser => {
@@ -320,14 +1281,14 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .User,
                     content: text,
                     timestamp: ts,
                     external_id: ext_id,
-                },
-                meta,
+                }),
             }
         }
         .AssistantMessage => {
@@ -349,15 +1310,15 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .Assistant,
                     content: text,
                     timestamp: ts,
                     model: state.current_model.clone(),
                     external_id: ext_id,
-                },
-                meta,
+                }),
             }
         }
         .AgentMessage => {
@@ -375,14 +1336,65 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
                 updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
             }
-            .Message {
-                msg: aglog.domain.ParsedMessage {
+            .Record {
+                meta,
+                msg: .Some(aglog.domain.ParsedMessage {
                     role: .Assistant,
                     content: text,
                     timestamp: ts,
                     model: state.current_model.clone(),
-                },
+                }),
+            }
+        }
+        .ToolCall => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let name = p.opt_str("name")? ?? ""
+            if name.is_empty() {
+                return .Skip
+            }
+            let call_id = p.opt_str("call_id")? ?? (p.opt_str("id")? ?? "")
+            let raw_arg = opt_str_field(p, "input")? ?? (opt_str_field(p, "arguments")? ?? "")
+            let meta = aglog.domain.SessionPatch {
+                started_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            .Record {
                 meta,
+                tool_calls: [aglog.domain.ParsedToolCall {
+                    call_id,
+                    tool_name: name.clone(),
+                    tool_category: aglog.domain.classify_tool_category(name),
+                    arg_summary: summarize_codex_arg(raw_arg),
+                    timestamp: ts,
+                }],
+            }
+        }
+        .ToolOutput => {
+            let root = std.json.Cursor.new(line)
+            let ts = root.opt_str("timestamp")? ?? ""
+            let .Some(p) = root.opt_field("payload")? else {
+                return .Skip
+            }
+            let call_id = p.opt_str("call_id")? ?? ""
+            if call_id.is_empty() {
+                return .Skip
+            }
+            let meta = aglog.domain.SessionPatch {
+                updated_at: if ts.is_empty() { .None } else { .Some(ts.clone()) },
+            }
+            if p.opt_field("output")? is .Some(oc) {
+                return .Record {
+                    meta,
+                    tool_results: [parse_codex_output_cursor(oc, call_id, ts)?],
+                }
+            }
+            .Record {
+                meta,
+                tool_results: [parse_codex_output("", call_id, ts)],
             }
         }
         .TokenCount => {
