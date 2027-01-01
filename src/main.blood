@@ -218,7 +218,7 @@ pub struct ErrorsArgs {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "aglog", version: "0.1.0", about: "Local-only multi-harness AI agent log indexer, search CLI, and TUI")
+@cli.Command(name: "aglog", version: "0.2.0", about: "Local-only multi-harness AI agent log indexer, search CLI, and TUI")
 pub enum Cli {
     @cli.Command(help: "Incrementally index JSONL logs into SQLite")
     Index(IndexArgs),
@@ -742,7 +742,7 @@ priv fn run_tui_live(
 
 /// Execute CLI dispatch without terminal host, subprocess, or network capabilities.
 pub fn run_cli_step(args: Vec<str>) -> CliOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
-    let parsed = try cli.parse_versioned<Cli>("aglog", "0.1.0", args)
+    let parsed = try cli.parse_versioned<Cli>("aglog", "0.2.0", args)
     match move parsed {
         .Ok(.Index(idx)) => .Done { code: run_index(move idx) },
         .Ok(.Search(sr)) => .Done { code: run_search(move sr) },
