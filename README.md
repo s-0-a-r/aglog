@@ -12,7 +12,7 @@ See [docs/SPEC.md](docs/SPEC.md) for the v0.1 baseline specification and [docs/S
 - Subagent awareness (`isSidechain`, child threads, Antigravity subagents), excluded by default and included with `--include-subagents`.
 - Machine-readable `--json` output on every CLI command and an offline-tested 2-pane TUI (`aglog tui`).
 - Cross-harness tool-call tracking across Claude Code, Codex, Antigravity CLI, and T3 Code Antigravity. Raw tool names stay intact while normalized categories (`shell`, `file_read`, `file_write`, `search`, `mcp`, `agent`, `other`) enable comparison across harnesses.
-- Tool-error FTS5 index (`tool_errors_fts`) guarded by `WHEN` triggers so only non-empty error excerpts enter the index for Japanese and English search, so successful tool output stays out of SQLite.
+- Tool-error FTS5 index (`tool_errors_fts`) guarded by `WHEN` triggers for Japanese and English search. Only non-empty error excerpts enter the index, and successful tool output stays out of SQLite.
 - Automatic Schema V2 migration that backfills existing v0.1 SQLite indexes on the next sync without requiring `--full`, while keeping v0.1 `--json` output backwards-compatible.
 
 ## Setup and build
