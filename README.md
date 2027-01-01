@@ -12,10 +12,10 @@ See [docs/SPEC.md](docs/SPEC.md) for the v0.1 baseline specification and [docs/S
 - Subagent awareness (`isSidechain`, child threads, Antigravity subagents), excluded by default and included with `--include-subagents`.
 - Machine-readable `--json` output on every CLI command and an offline-tested 2-pane TUI (`aglog tui`).
 - Cross-harness tool-call tracking across Claude Code, Codex, Antigravity CLI, and T3 Code Antigravity. Raw tool names stay intact while normalized categories (`shell`, `file_read`, `file_write`, `search`, `mcp`, `agent`, `other`) enable comparison across harnesses.
-- Tool-error FTS5 index (`tool_errors_fts`) guarded by `WHEN` triggers so only non-empty error excerpts enter the index for Japanese and English search, keeping successful tool output out of SQLite.
+- Tool-error FTS5 index (`tool_errors_fts`) guarded by `WHEN` triggers so only non-empty error excerpts enter the index for Japanese and English search, so successful tool output stays out of SQLite.
 - Automatic Schema V2 migration that backfills existing v0.1 SQLite indexes on the next sync without requiring `--full`, while keeping v0.1 `--json` output backwards-compatible.
 
-## Setup and Build
+## Setup and build
 
 Install Blood `v0.0.27` locally through `mise.toml`, then build the native binary.
 
@@ -40,7 +40,7 @@ Every command accepts source and database overrides (`--db-path`, `--claude-dir`
 
 `search`, `show`, `stats`, `tools`, `errors`, and `tui` run an automatic incremental sync before querying unless `--no-sync` is passed. Existing v0.1 SQLite indexes migrate to Schema V2 and backfill tool calls automatically on the next sync.
 
-## TUI Keybindings
+## TUI keybindings
 
 `aglog tui` opens a 2-pane browser with incremental fuzzy and FTS5 search on the left and a conversation preview with model and token totals on the right.
 
@@ -54,7 +54,7 @@ Every command accepts source and database overrides (`--db-path`, `--claude-dir`
 - Filter pills in the left pane also respond to mouse clicks.
 - `Esc` clears the active text input when non-empty, or quits when empty. `Ctrl+C` and `Ctrl+Q` quit immediately (`q` quits outside text inputs).
 
-## Environment Variables
+## Environment variables
 
 - `AGLOG_DB_PATH` overrides the SQLite index path (defaults to `$XDG_CACHE_HOME/aglog/index.db`, falling back to `~/.cache/aglog/index.db`).
 - `XDG_CACHE_HOME` sets the default cache base directory when `AGLOG_DB_PATH` is unset.
@@ -64,7 +64,7 @@ Every command accepts source and database overrides (`--db-path`, `--claude-dir`
 - `AGLOG_AGY_DIR` overrides `~/.gemini/antigravity-cli/brain`.
 - `AGLOG_AGY_T3_DIR` overrides `~/.t3/userdata/providers/antigravity`.
 
-## Security and Capabilities
+## Security and capabilities
 
 - `package.blood` restricts top-level capabilities to `[.Fs, .Env, .Stdio, .Clock, .Random]` and omits `.Net` and `.Process`.
 - Log sources are read from JSONL files only; `aglog` never modifies source logs or connects to live WAL SQLite databases owned by other applications.
