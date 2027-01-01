@@ -154,15 +154,17 @@ priv fn scan_source_file(
         }
     }
 
-    let final_sid = match merged_meta.session_id {
-        .Some(s) if !s.is_empty() => s.clone(),
-        _ => if !initial_sid.is_empty() {
-            initial_sid.clone()
-        } else if file.harness is .Agy | .AgyT3 {
-            aglog.parser.agy.conversation_id_from_path(file.path)
-        } else {
-            file_stem(file.path)
-        },
+    let final_sid = if !initial_sid.is_empty() {
+        initial_sid.clone()
+    } else {
+        match merged_meta.session_id {
+            .Some(s) if !s.is_empty() => s.clone(),
+            _ => if file.harness is .Agy | .AgyT3 {
+                aglog.parser.agy.conversation_id_from_path(file.path)
+            } else {
+                file_stem(file.path)
+            },
+        }
     }
     let last_model = if !codex_state.current_model.is_empty() {
         codex_state.current_model
@@ -269,7 +271,10 @@ pub fn sync(
         } else {
             ""
         }
-        let final_sid = if is_reindex || prev is .None {
+        let added = scan.msgs.len()
+        let added_tools = scan.tool_call_count
+        let has_session_write = added > 0 || added_tools > 0 || !scan.merged_meta.is_empty()
+        let final_sid = if is_reindex || init_sid.is_empty() {
             match aglog.db.session_source_path(scan.session_id)? {
                 .Some(owner) if owner != file.path => {
                     let digest = std.enc.hex_32(std.crypto.sha256(file.path))
@@ -281,14 +286,19 @@ pub fn sync(
         } else {
             scan.session_id.clone()
         }
-        let added = scan.msgs.len()
-        let added_tools = scan.tool_call_count
+        let persisted_sid = if has_session_write {
+            final_sid.clone()
+        } else if !is_reindex {
+            init_sid.clone()
+        } else {
+            ""
+        }
         let start_seq = init_seq
         let start_tool_seq = init_tool_seq
         let state = aglog.domain.FileState {
             path: file.path.clone(),
             harness: file.harness,
-            session_id: final_sid.clone(),
+            session_id: persisted_sid,
             mtime_ns: file.mtime_ns,
             size: file.size,
             inode: file.inode,
@@ -303,7 +313,7 @@ pub fn sync(
                 if is_reindex && (!prev_sid_to_delete.is_empty() || had_prev) {
                     aglog.db.delete_file_and_session(file.path, prev_sid_to_delete)?
                 }
-                if added > 0 || added_tools > 0 || !scan.merged_meta.is_empty() {
+                if has_session_write {
                     aglog.db.apply_session_update(final_sid, file.harness, file.path, scan.merged_meta, added)?
                 }
                 if added > 0 {
