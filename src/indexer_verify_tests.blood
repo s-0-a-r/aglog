@@ -334,3 +334,143 @@ test "sync preserves Antigravity FIFO ordering across repeated RUNNING events an
         }
     }
 }
+
+test "sync preserves disambiguated session_id and skipped-start collision resolution across incremental appends" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p1")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p2")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p3")?
+        std.sys.Fs.make_dir_all("/h/.codex/sessions/2026/12/30")?
+
+        let cl_copy1 = "/h/.claude/projects/p1/dup.jsonl"
+        let cl_copy2 = "/h/.claude/projects/p2/dup.jsonl"
+        let cl_copy3 = "/h/.claude/projects/p3/dup.jsonl"
+        let cx_sub = "/h/.codex/sessions/2026/12/30/rollout-2026-12-30T01-02-00-child1.jsonl"
+
+        std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
+        std.sys.write_text(cl_copy1, make_claude_user("same-sid", "alpha p1 first", "2026-12-30T02:00:00Z"))?
+        std.sys.write_text(cl_copy2, make_claude_user("same-sid", "alpha p2 first", "2026-12-30T02:00:00Z"))?
+        std.sys.write_text(cl_copy3, "{\"type\":\"file-history-snapshot\",\"snapshot\":{}}\n")?
+        std.sys.write_text(
+            cx_sub,
+            "{\"timestamp\":\"2026-12-30T01:02:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"child1\",\"cwd\":\"/repo\",\"source\":{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"cx1\"}}},\"thread_source\":\"subagent\",\"forked_from_id\":\"cx1\"}}\n",
+        )?
+
+        let cfg = aglog.discover.SourceConfig {
+            claude_dir: .Some("/h/.claude/projects"),
+            codex_dir: .Some("/h/.codex/sessions"),
+        }
+        provide { sql.sqlite.Memory } {
+            let r1 = sync(cfg, .{})?
+            assert r1.failed_files == 0
+            assert aglog.db.dump_sessions()?.len() == 3
+            let .Some(fs3_init) = aglog.db.get_file_state(cl_copy3)? else { assert false; return }
+            assert fs3_init.session_id.is_empty()
+
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            append_file_text(cl_copy2, "{\"type\":\"file-history-snapshot\",\"snapshot\":{}}\n")?
+            let _ = sync(cfg, .{})?
+            let .Some(fs2_mid) = aglog.db.get_file_state(cl_copy2)? else { assert false; return }
+            assert fs2_mid.session_id.starts_with("same-sid#")
+
+            std.sys.Clock.Test.advance(std.time.seconds(10))
+            let p1_chunk = make_claude_assistant("same-sid", "m1", "alpha p1 reply", "2026-12-30T02:01:00Z", 5)
+            p1_chunk.push("{\"type\":\"assistant\",\"sessionId\":\"same-sid\",\"timestamp\":\"2026-12-30T02:01:01Z\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"command\":\"echo p1\"}}]}}\n")
+            p1_chunk.push("{\"type\":\"user\",\"sessionId\":\"same-sid\",\"timestamp\":\"2026-12-30T02:01:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t1\",\"is_error\":true,\"content\":\"p1 失敗\"}]}}\n")
+            append_file_text(cl_copy1, p1_chunk)?
+
+            let p2_chunk = make_claude_assistant("same-sid", "m2", "alpha p2 reply", "2026-12-30T02:02:00Z", 9)
+            p2_chunk.push("{\"type\":\"assistant\",\"sessionId\":\"same-sid\",\"timestamp\":\"2026-12-30T02:02:01Z\",\"message\":{\"id\":\"m2\",\"content\":[{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Bash\",\"input\":{\"command\":\"echo p2\"}}]}}\n")
+            p2_chunk.push("{\"type\":\"user\",\"sessionId\":\"same-sid\",\"timestamp\":\"2026-12-30T02:02:02Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"t2\",\"is_error\":true,\"content\":\"p2 失敗\"}]}}\n")
+            append_file_text(cl_copy2, p2_chunk)?
+
+            append_file_text(cl_copy3, make_claude_user("same-sid", "alpha p3 late", "2026-12-30T02:10:00Z"))?
+
+            let cx_chunk = "{\"timestamp\":\"2026-12-30T01:00:00Z\",\"type\":\"session_meta\",\"payload\":{\"id\":\"cx1\",\"cwd\":\"/repo\",\"source\":\"vscode\",\"thread_source\":\"user\"}}\n"
+            cx_chunk.push(make_codex_user("alpha child turn", "2026-12-30T01:05:01Z"))
+            append_file_text(cx_sub, cx_chunk)?
+
+            let r3 = sync(cfg, .{})?
+            assert r3.failed_files == 0
+
+            let .Some(fs2_final) = aglog.db.get_file_state(cl_copy2)? else { assert false; return }
+            let .Some(fs3_final) = aglog.db.get_file_state(cl_copy3)? else { assert false; return }
+            let p2_sid = fs2_final.session_id
+            let p3_sid = fs3_final.session_id
+            assert p2_sid.starts_with("same-sid#")
+            assert p3_sid.starts_with("same-sid#")
+            assert p2_sid != p3_sid
+
+            let inc_s = aglog.db.dump_sessions()?
+            assert inc_s.len() == 4
+            let found_p1 = false
+            let found_p2 = false
+            let found_p3 = false
+            let found_child = false
+            for s in inc_s {
+                assert s.id != "cx1"
+                if s.id == "same-sid" && s.message_count == 2 {
+                    found_p1 = true
+                } else if s.id == p2_sid && s.message_count == 2 {
+                    found_p2 = true
+                } else if s.id == p3_sid && s.message_count == 1 {
+                    found_p3 = true
+                } else if s.id == "child1" && s.is_subagent == 1 && s.parent_session_id == "cx1" && s.message_count == 1 {
+                    found_child = true
+                }
+            }
+            assert found_p1
+            assert found_p2
+            assert found_p3
+            assert found_child
+
+            let inc_m = aglog.db.dump_messages()?
+            let p1_msgs: u64 = 0
+            let p2_msgs: u64 = 0
+            let p3_msgs: u64 = 0
+            let child_msgs: u64 = 0
+            for m in inc_m {
+                if m.session_id == "same-sid" {
+                    p1_msgs += 1
+                } else if m.session_id == p2_sid {
+                    p2_msgs += 1
+                } else if m.session_id == p3_sid {
+                    p3_msgs += 1
+                } else if m.session_id == "child1" {
+                    child_msgs += 1
+                }
+            }
+            assert p1_msgs == 2
+            assert p2_msgs == 2
+            assert p3_msgs == 1
+            assert child_msgs == 1
+
+            let inc_t = aglog.db.dump_tool_calls()?
+            assert inc_t.len() == 2
+            let found_t1 = false
+            let found_t2 = false
+            for tc in inc_t {
+                if tc.session_id == "same-sid" && tc.call_id == "t1" {
+                    found_t1 = true
+                } else if tc.session_id == p2_sid && tc.call_id == "t2" {
+                    found_t2 = true
+                }
+            }
+            assert found_t1
+            assert found_t2
+
+            let inc_jp = aglog.query.search(.{ query: .Some("増分"), include_subagents: true, limit: 50 })?.count
+            let inc_en = aglog.query.search(.{ query: .Some("alpha"), include_subagents: true, limit: 50 })?.count
+            let inc_err_fts = aglog.db.count_tool_error_fts("失敗")?
+            assert snapshot_matches_full_oracle(
+                cfg,
+                inc_s.view_of(),
+                inc_m.view_of(),
+                inc_t.view_of(),
+                inc_jp,
+                inc_en,
+                inc_err_fts,
+            )
+        }
+    }
+}
