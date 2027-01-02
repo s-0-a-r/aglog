@@ -290,10 +290,12 @@ test "sync indexes colliding codex branches, 2-meta subagent rollouts, and copie
     }
 }
 
-test "sync preserves Antigravity FIFO ordering across repeated RUNNING events and matches full reindex" {
+test "sync correlates Antigravity tool calls by step_index across RUNNING, out-of-order, rewind, and legacy results" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
         std.sys.Fs.make_dir_all("/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs")?
+        std.sys.Fs.make_dir_all("/h/.claude/projects/p1")?
         let agy_path = "/h/.gemini/antigravity-cli/brain/c1/.system_generated/logs/transcript.jsonl"
+        let cl_path = "/h/.claude/projects/p1/adv.jsonl"
         std.sys.Clock.Test.advance(std.time.seconds(1_700_000_000))
         let turn1 = make_agy_user("alpha start", "2026-12-31T00:00:00Z")
         turn1.push("{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:01Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"step 1\"}}]}\n")
@@ -301,7 +303,12 @@ test "sync preserves Antigravity FIFO ordering across repeated RUNNING events an
         turn1.push("{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-31T00:00:03Z\"}\n")
         std.sys.write_text(agy_path, turn1)?
 
+        let cl_body = "{\"type\":\"assistant\",\"sessionId\":\"adv1\",\"timestamp\":\"2026-12-31T00:00:01Z\",\"message\":{\"id\":\"ma1\",\"content\":[{\"type\":\"server_tool_use\",\"id\":\"srv1\",\"name\":\"advisor\",\"input\":{}},{\"type\":\"server_tool_use\",\"id\":\"srv2\",\"name\":\"advisor\",\"input\":{}}]}}\n"
+        cl_body.push("{\"type\":\"assistant\",\"sessionId\":\"adv1\",\"timestamp\":\"2026-12-31T00:00:02Z\",\"message\":{\"id\":\"ma1\",\"content\":[{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srv1\",\"content\":{\"type\":\"advisor_redacted_result\",\"encrypted_content\":\"x\"}},{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srv2\",\"content\":{\"type\":\"advisor_tool_result_error\",\"error_code\":\"unavailable\"}}]}}\n")
+        std.sys.write_text(cl_path, cl_body)?
+
         let cfg = aglog.discover.SourceConfig {
+            claude_dir: .Some("/h/.claude/projects"),
             agy_dir: .Some("/h/.gemini/antigravity-cli/brain"),
         }
         provide { sql.sqlite.Memory } {
@@ -309,13 +316,63 @@ test "sync preserves Antigravity FIFO ordering across repeated RUNNING events an
             std.sys.Clock.Test.advance(std.time.seconds(10))
             let turn2 = "{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:04Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"step 2\"}}]}\n"
             turn2.push("{\"step_index\":5,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"2026-12-31T00:00:05Z\"}\n")
+            turn2.push("{\"step_index\":10,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:10Z\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"exit1\"}},{\"name\":\"edit_file\",\"args\":{\"Path\":\"b\"}}]}\n")
+            turn2.push("{\"step_index\":12,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"exit_code\":1,\"created_at\":\"2026-12-31T00:00:12Z\"}\n")
+            turn2.push("{\"step_index\":13,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:13Z\"}\n")
+            turn2.push("{\"step_index\":11,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:11Z\"}\n")
+            turn2.push("{\"step_index\":21,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"RUNNING\",\"created_at\":\"2026-12-31T00:00:21Z\"}\n")
+            turn2.push("{\"step_index\":20,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:20Z\",\"tool_calls\":[{\"name\":\"schedule\",\"args\":{}}]}\n")
+            turn2.push("{\"step_index\":30,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:30Z\",\"tool_calls\":[{\"name\":\"view_file\",\"args\":{\"Path\":\"c\"}}]}\n")
+            turn2.push("{\"step_index\":31,\"source\":\"MODEL\",\"type\":\"VIEW_FILE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:31Z\"}\n")
+            turn2.push("{\"step_index\":30,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:32Z\",\"tool_calls\":[{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"rewound\"}}]}\n")
+            turn2.push("{\"step_index\":31,\"source\":\"MODEL\",\"type\":\"RUN_COMMAND\",\"status\":\"DONE\",\"exit_code\":2,\"created_at\":\"2026-12-31T00:00:33Z\"}\n")
+            turn2.push("{\"step_index\":40,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:40Z\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"d\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"inv\"}}]}\n")
+            turn2.push("{\"step_index\":41,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"CANCELED\",\"created_at\":\"2026-12-31T00:00:41Z\"}\n")
+            turn2.push("{\"step_index\":42,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"INVALID\",\"error\":\"invalid call\",\"created_at\":\"2026-12-31T00:00:42Z\"}\n")
             append_file_text(agy_path, turn2)?
             let _ = sync(cfg, .{})?
 
             let snaps = aglog.db.dump_tool_calls()?
-            assert snaps.len() == 2
-            assert snaps[0].status == "ok" && snaps[0].exit_code == .Some(0)
-            assert snaps[1].status == "pending"
+            assert snaps.len() == 12
+            let adv_ok = false
+            let adv_err = false
+            let c1_ok: u64 = 0
+            for tc in snaps {
+                if tc.session_id == "adv1" {
+                    if tc.call_id == "srv1" && tc.status == "ok" && tc.tool_category == "agent" {
+                        adv_ok = true
+                    } else if tc.call_id == "srv2" && tc.status == "error" && tc.error_excerpt == "unavailable" {
+                        adv_err = true
+                    }
+                } else if tc.session_id == "c1" {
+                    if tc.call_seq == 0 {
+                        assert tc.call_id == "step:2" && tc.status == "running"
+                    } else if tc.call_seq == 1 {
+                        assert tc.call_id == "step:5" && tc.status == "ok" && tc.exit_code == .Some(0)
+                    } else if tc.call_seq == 2 {
+                        assert tc.tool_name == "read_file" && tc.status == "ok" && tc.exit_code is .None
+                    } else if tc.call_seq == 3 {
+                        assert tc.tool_name == "run_command" && tc.status == "error" && tc.exit_code == .Some(1)
+                    } else if tc.call_seq == 4 {
+                        assert tc.tool_name == "edit_file" && tc.status == "ok" && tc.exit_code is .None
+                    } else if tc.call_seq == 5 {
+                        assert tc.tool_name == "schedule" && tc.call_id == "step:21" && tc.status == "running"
+                    } else if tc.call_seq == 6 {
+                        assert tc.tool_name == "view_file" && tc.call_id == "step:31" && tc.status == "ok" && tc.exit_code is .None
+                    } else if tc.call_seq == 7 {
+                        assert tc.tool_name == "run_command" && tc.call_id == "step:31" && tc.status == "error" && tc.exit_code == .Some(2)
+                    } else if tc.call_seq == 8 {
+                        assert tc.tool_name == "read_file" && tc.call_id == "step:41" && tc.status == "pending"
+                    } else if tc.call_seq == 9 {
+                        assert tc.tool_name == "run_command" && tc.call_id == "step:42" && tc.status == "error" && tc.error_excerpt == "invalid call"
+                    }
+                    c1_ok += 1
+                }
+            }
+            assert adv_ok
+            assert adv_err
+            assert c1_ok == 10
+            assert aglog.db.count_tool_error_fts("unavailable")? == 1
 
             let inc_s = aglog.db.dump_sessions()?
             let inc_m = aglog.db.dump_messages()?

@@ -100,7 +100,7 @@ priv fn inspect_content_blocks(content_c: std.json.Cursor) -> (bool, bool, bool)
                                 has_text = true
                             } else if aglog.jsonl.bytes_eq(tr, "tool_use") || aglog.jsonl.bytes_eq(tr, "server_tool_use") {
                                 has_tool_use = true
-                            } else if aglog.jsonl.bytes_eq(tr, "tool_result") {
+                            } else if aglog.jsonl.bytes_eq(tr, "tool_result") || aglog.jsonl.bytes_eq(tr, "advisor_tool_result") {
                                 has_tool_result = true
                             }
                             break
@@ -182,6 +182,26 @@ priv fn extract_error_content(content_c: std.json.Cursor) -> str fails { std.jso
     }
 }
 
+priv fn parse_advisor_result(elem: std.json.Cursor, move call_id: str, ts: str) -> aglog.domain.ParsedToolResult fails { std.json.Bad } {
+    if elem.opt_field("content")? is .Some(cc) && cc.kind()? is .Object {
+        if cc.opt_str_raw("type")? is .Some(tr) && aglog.jsonl.bytes_eq(tr, "advisor_tool_result_error") {
+            let raw_code = cc.opt_str("error_code")? ?? ""
+            let excerpt = if raw_code.is_empty() { "advisor_tool_result_error" } else { raw_code }
+            return aglog.domain.ParsedToolResult {
+                call_id,
+                status: .Error,
+                error_excerpt: excerpt,
+                timestamp: ts.clone(),
+            }
+        }
+    }
+    aglog.domain.ParsedToolResult {
+        call_id,
+        status: .Ok,
+        timestamp: ts.clone(),
+    }
+}
+
 priv fn extract_tool_results(content_c: std.json.Cursor, ts: str) -> Vec<aglog.domain.ParsedToolResult> fails { std.json.Bad } {
     let results: Vec<aglog.domain.ParsedToolResult> = []
     if !(content_c.kind()? is .Array) {
@@ -191,13 +211,18 @@ priv fn extract_tool_results(content_c: std.json.Cursor, ts: str) -> Vec<aglog.d
     while iter.next_elem()? is .Some(elem) {
         if elem.kind()? is .Object {
             let is_tr = false
+            let is_advisor = false
             let is_err = false
             let has_id = false
             let obj = elem
             while obj.next_field()? is .Some(f) {
                 if f.key_eq("type") && f.value.kind()? is .Str {
-                    if aglog.jsonl.bytes_eq(f.value.as_str_raw()?, "tool_result") {
+                    let tr = f.value.as_str_raw()?
+                    if aglog.jsonl.bytes_eq(tr, "tool_result") {
                         is_tr = true
+                    } else if aglog.jsonl.bytes_eq(tr, "advisor_tool_result") {
+                        is_tr = true
+                        is_advisor = true
                     } else {
                         is_tr = false
                         break
@@ -210,21 +235,25 @@ priv fn extract_tool_results(content_c: std.json.Cursor, ts: str) -> Vec<aglog.d
             }
             if is_tr && has_id {
                 let call_id = elem.opt_str("tool_use_id")? ?? ""
-                let excerpt = if is_err {
-                    match elem.opt_field("content")? {
-                        .Some(cc) => extract_error_content(cc)?,
-                        .None => "",
-                    }
+                if is_advisor {
+                    results.push(parse_advisor_result(elem, move call_id, ts)?)
                 } else {
-                    ""
+                    let excerpt = if is_err {
+                        match elem.opt_field("content")? {
+                            .Some(cc) => extract_error_content(cc)?,
+                            .None => "",
+                        }
+                    } else {
+                        ""
+                    }
+                    let status: aglog.domain.ToolStatus = if is_err { .Error } else { .Ok }
+                    results.push(aglog.domain.ParsedToolResult {
+                        call_id,
+                        status,
+                        error_excerpt: excerpt,
+                        timestamp: ts.clone(),
+                    })
                 }
-                let status: aglog.domain.ToolStatus = if is_err { .Error } else { .Ok }
-                results.push(aglog.domain.ParsedToolResult {
-                    call_id,
-                    status,
-                    error_excerpt: excerpt,
-                    timestamp: ts.clone(),
-                })
             }
         }
     }
@@ -406,14 +435,11 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                 }
                 _ => false,
             }
-            let (has_text, has_tu) = match msg_c.opt_field("content")? {
-                .Some(cc) => {
-                    let (ht, htu, _htr) = inspect_content_blocks(cc)?
-                    (ht, htu)
-                }
-                .None => (false, false),
+            let (has_text, has_tu, has_tr) = match msg_c.opt_field("content")? {
+                .Some(cc) => inspect_content_blocks(cc)?,
+                .None => (false, false, false),
             }
-            if !has_text && !has_tu && is_dup_id {
+            if !has_text && !has_tu && !has_tr && is_dup_id {
                 return .Skip
             }
             let tokens = if is_dup_id {
@@ -455,6 +481,14 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
             } else {
                 []
             }
+            let tool_results = if has_tr {
+                match msg_c.opt_field("content")? {
+                    .Some(cc) => extract_tool_results(cc, ts)?,
+                    .None => [],
+                }
+            } else {
+                []
+            }
             let msg: Option<aglog.domain.ParsedMessage> = if text.is_empty() {
                 .None
             } else {
@@ -472,14 +506,14 @@ pub fn parse_line(line: [u8], path: str, mut state: ParserState) -> aglog.domain
                     external_id: ext_id,
                 })
             }
-            if msg is .None && tool_calls.is_empty() {
+            if msg is .None && tool_calls.is_empty() && tool_results.is_empty() {
                 if meta.is_empty() { .Skip } else { .SessionMeta(meta) }
             } else {
                 .Record {
                     meta,
                     msg,
                     tool_calls,
-                    tool_results: [],
+                    tool_results,
                 }
             }
         }

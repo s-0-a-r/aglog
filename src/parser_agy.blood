@@ -103,7 +103,17 @@ pub fn classify(line: [u8]) -> LineKind fails { std.json.Bad } {
                 return .UserInput
             } else if aglog.jsonl.bytes_eq(raw, "PLANNER_RESPONSE") {
                 return .PlannerResponse
-            } else if aglog.jsonl.bytes_eq(raw, "GENERIC") {
+            } else if aglog.jsonl.bytes_eq(raw, "GENERIC")
+                || aglog.jsonl.bytes_eq(raw, "RUN_COMMAND")
+                || aglog.jsonl.bytes_eq(raw, "VIEW_FILE")
+                || aglog.jsonl.bytes_eq(raw, "LIST_DIRECTORY")
+                || aglog.jsonl.bytes_eq(raw, "CODE_ACTION")
+                || aglog.jsonl.bytes_eq(raw, "GREP_SEARCH")
+                || aglog.jsonl.bytes_eq(raw, "SEARCH_WEB")
+                || aglog.jsonl.bytes_eq(raw, "ASK_QUESTION")
+                || aglog.jsonl.bytes_eq(raw, "READ_URL_CONTENT")
+                || aglog.jsonl.bytes_eq(raw, "INVOKE_SUBAGENT")
+            {
                 return .Generic
             } else if aglog.jsonl.bytes_eq(raw, "SYSTEM_MESSAGE") {
                 if saw_step_index {
@@ -136,6 +146,20 @@ priv fn extract_agy_arg_summary(args_c: std.json.Cursor) -> str fails { std.json
     ""
 }
 
+priv fn step_index_opt(root: std.json.Cursor) -> Option<u64> fails { std.json.Bad } {
+    match root.opt_field("step_index")? {
+        .Some(vc) => if vc.kind()? is .Number {
+            match try vc.as_u64() {
+                .Ok(n) => .Some(n),
+                .Err(_) => .None,
+            }
+        } else {
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn extract_agy_tool_calls(root: std.json.Cursor, ts: str) -> Vec<aglog.domain.ParsedToolCall> fails { std.json.Bad } {
     let calls: Vec<aglog.domain.ParsedToolCall> = []
     let .Some(tc_arr) = root.opt_field("tool_calls")? else {
@@ -144,17 +168,24 @@ priv fn extract_agy_tool_calls(root: std.json.Cursor, ts: str) -> Vec<aglog.doma
     if !(tc_arr.kind()? is .Array) {
         return calls
     }
+    let step_opt = step_index_opt(root)?
+    let idx: u64 = 0
     let iter = tc_arr
     while iter.next_elem()? is .Some(elem) {
         if elem.kind()? is .Object {
             let name = elem.opt_str("name")? ?? ""
             if !name.is_empty() {
+                let call_id = match step_opt {
+                    .Some(s) => "step:${s.saturating_add(1).saturating_add(idx)}",
+                    .None => "",
+                }
+                idx += 1
                 let summary = match elem.opt_field("args")? {
                     .Some(ac) => extract_agy_arg_summary(ac)?,
                     .None => "",
                 }
                 calls.push(aglog.domain.ParsedToolCall {
-                    call_id: "",
+                    call_id,
                     tool_name: name.clone(),
                     tool_category: aglog.domain.classify_tool_category(name),
                     arg_summary: summary,
@@ -287,7 +318,7 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
                     } else if aglog.jsonl.bytes_eq(sr, "RUNNING") {
                         saw_status = true
                         is_running = true
-                    } else if aglog.jsonl.bytes_eq(sr, "ERROR") {
+                    } else if aglog.jsonl.bytes_eq(sr, "ERROR") || aglog.jsonl.bytes_eq(sr, "INVALID") {
                         saw_status = true
                         is_err_status = true
                     }
@@ -342,10 +373,14 @@ pub fn parse_line(line: [u8], path: str) -> aglog.domain.ParseEvent fails { std.
             } else {
                 return .Skip
             }
+            let call_id = match step_index_opt(root)? {
+                .Some(s) => "step:$s",
+                .None => "",
+            }
             .Record {
                 meta,
                 tool_results: [aglog.domain.ParsedToolResult {
-                    call_id: "",
+                    call_id,
                     status,
                     exit_code,
                     error_excerpt: err_excerpt,
