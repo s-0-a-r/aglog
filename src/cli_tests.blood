@@ -11,7 +11,7 @@ priv fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.S
 test "cli parses index flags and overrides" {
     let parsed = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["index", "--full", "--json", "--db-path", "/tmp/idx.db", "--claude-dir", "/c"],
     )?
     let .Index(args) = parsed else { assert false; return }
@@ -35,7 +35,7 @@ test "cli reports help with exit 0 and invalid flag with exit 2" {
         let rc_ver = run_cli(["--version"])
         assert rc_ver == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("0.2.0")
+        assert out.contains("0.2.1")
     }
     provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Clock.Test, std.sys.Random.Fixed } {
         let rc_bad = run_cli(["index", "--unknown-flag"])
@@ -153,7 +153,7 @@ test "run_cli index runs initial, skip, and append syncs end to end" {
 test "cli parses search, show, and stats flags and rejects invalid option values" {
     let p_search = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["search", "増分", "--harness", "claude", "--project", "aglog", "--model", "opus", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--limit", "5", "--no-sync", "--json"],
     )?
     let .Search(sa) = p_search else { assert false; return }
@@ -170,7 +170,7 @@ test "cli parses search, show, and stats flags and rejects invalid option values
 
     let p_show = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["show", "sess-1", "--max-chars", "120", "--tools", "--include-subagents", "--no-sync", "--json"],
     )?
     let .Show(sh) = p_show else { assert false; return }
@@ -183,7 +183,7 @@ test "cli parses search, show, and stats flags and rejects invalid option values
 
     let p_stats = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["stats", "--by", "day", "--since", "2026-12-01", "--no-sync", "--json"],
     )?
     let .Stats(st) = p_stats else { assert false; return }
@@ -194,7 +194,7 @@ test "cli parses search, show, and stats flags and rejects invalid option values
 
     let p_tools = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["tools", "--by", "category", "--harness", "claude", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--sort", "rate", "--include-subagents", "--limit", "10", "--no-sync", "--json"],
     )?
     let .Tools(tl) = p_tools else { assert false; return }
@@ -212,7 +212,7 @@ test "cli parses search, show, and stats flags and rejects invalid option values
 
     let p_errors = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["errors", "失敗", "--harness", "claude", "--tool", "bash", "--category", "shell", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--limit", "5", "--no-sync", "--json"],
     )?
     let .Errors(er) = p_errors else { assert false; return }
@@ -416,7 +416,7 @@ test "run_cli search auto-syncs, honors --no-sync, and show/stats return expecte
 test "cli parses tui flags, rejects invalid options, and returns LaunchTui config" {
     let p_tui = cli.parse_versioned<Cli>(
         "aglog",
-        "0.2.0",
+        "0.2.1",
         ["tui", "--harness", "claude", "--project", "aglog", "--since", "2026-12-01", "--until", "2026-12-31", "--include-subagents", "--no-sync"],
     )?
     let .Tui(ta) = p_tui else { assert false; return }

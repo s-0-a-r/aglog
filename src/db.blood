@@ -146,6 +146,13 @@ DELETE FROM sessions;
 DELETE FROM indexed_files;
 """
 
+const SCHEMA_V3: str = """
+DELETE FROM tool_calls;
+DELETE FROM messages;
+DELETE FROM sessions;
+DELETE FROM indexed_files;
+"""
+
 @derive(sql.Row)
 priv struct FileStateRow {
     path: str,
@@ -183,6 +190,7 @@ pub fn init_schema() needs { sql.Db } fails { sql.Error } {
     let migrations: Vec<sql.Migration> = [
         sql.Migration { version: 1, name: "initial_aglog_schema", up: SCHEMA_V1 },
         sql.Migration { version: 2, name: "tool_calls_and_error_fts", up: SCHEMA_V2 },
+        sql.Migration { version: 3, name: "rebackfill_tool_pairing_v021", up: SCHEMA_V3 },
     ]
     let _ = sql.migrate(migrations.view_of())?
 }
@@ -419,11 +427,12 @@ pub fn insert_tool_calls(
     }
 }
 
-/// Apply normalized tool completion or failure results by `call_id`, or FIFO oldest pending row when empty.
+/// Apply normalized tool completion or failure results to the latest matching `call_id` row (or FIFO oldest pending row when empty), returning unmatched named results.
 pub fn apply_tool_results(
     session_id: str,
     results: [aglog.domain.ParsedToolResult],
-) needs { sql.Db } fails { sql.Error } {
+) -> Vec<aglog.domain.ParsedToolResult> needs { sql.Db } fails { sql.Error } {
+    let unmatched: Vec<aglog.domain.ParsedToolResult> = []
     for r in results {
         let excerpt = if r.error_excerpt.is_empty() {
             ""
@@ -440,17 +449,24 @@ pub fn apply_tool_results(
             .None => sql.null(),
         }
         if !r.call_id.is_empty() {
-            let _ = sql.exec(
-                "UPDATE tool_calls SET status = ?3, exit_code = ?4, error_excerpt = ?5, error_cjk_bigrams = ?6 WHERE session_id = ?1 AND call_id = ?2",
-                [
-                    sql.text(session_id),
-                    sql.text(r.call_id),
-                    sql.text(r.status.as_str()),
-                    ec_val,
-                    sql.text(excerpt),
-                    sql.text(bigrams),
-                ],
+            let match_id = sql.scalar_opt<i64>(
+                "SELECT id FROM tool_calls WHERE session_id = ?1 AND call_id = ?2 ORDER BY call_seq DESC LIMIT 1",
+                [sql.text(session_id), sql.text(r.call_id)],
             )?
+            if match_id is .Some(row_id) {
+                let _ = sql.exec(
+                    "UPDATE tool_calls SET status = ?2, exit_code = ?3, error_excerpt = ?4, error_cjk_bigrams = ?5 WHERE id = ?1",
+                    [
+                        sql.int(row_id),
+                        sql.text(r.status.as_str()),
+                        ec_val,
+                        sql.text(excerpt),
+                        sql.text(bigrams),
+                    ],
+                )?
+            } else {
+                unmatched.push(r.clone())
+            }
         } else {
             let pending_id = if r.status is .Running {
                 sql.scalar_opt<i64>(
@@ -477,6 +493,7 @@ pub fn apply_tool_results(
             }
         }
     }
+    unmatched
 }
 
 /// Apply a thread title from Codex `session_index.jsonl` when the session exists.

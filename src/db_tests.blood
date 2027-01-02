@@ -146,7 +146,7 @@ test "V1 to V2 migration resets stale cursors and tool_errors_fts indexes only e
             aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "cargo test", timestamp: "2026-12-31T00:00:01Z" },
             aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "blood test", timestamp: "2026-12-31T00:00:02Z" },
         ])?
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
             aglog.domain.ParsedToolResult { call_id: "", status: .Error, exit_code: .Some(2), error_excerpt: "コンパイル失敗 permission denied" },
         ])?
@@ -167,7 +167,7 @@ test "V1 to V2 migration resets stale cursors and tool_errors_fts indexes only e
             aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 1", timestamp: "2026-12-31T01:00:00Z" },
             aglog.domain.ParsedToolCall { call_id: "", tool_name: "run_command", tool_category: .Shell, arg_summary: "step 2", timestamp: "2026-12-31T01:00:01Z" },
         ])?
-        apply_tool_results("s2", [
+        let _ = apply_tool_results("s2", [
             aglog.domain.ParsedToolResult { call_id: "", status: .Running },
             aglog.domain.ParsedToolResult { call_id: "", status: .Ok, exit_code: .Some(0) },
             aglog.domain.ParsedToolResult { call_id: "", status: .Running },
@@ -188,14 +188,14 @@ test "tool_errors_fts preserves shared tokens across error updates and clears on
         insert_tool_calls("s1", 0, [
             aglog.domain.ParsedToolCall { call_id: "tu1", tool_name: "Bash", tool_category: .Shell, arg_summary: "test", timestamp: "2026-12-31T00:00:01Z" },
         ])?
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha beta コンパイル失敗" },
         ])?
         assert count_tool_error_fts("alpha")? == 1
         assert count_tool_error_fts("beta")? == 1
         assert count_tool_error_fts("コンパイル失敗")? == 1
 
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
         ])?
         assert count_tool_error_fts("alpha")? == 1
@@ -203,20 +203,20 @@ test "tool_errors_fts preserves shared tokens across error updates and clears on
         assert count_tool_error_fts("gamma")? == 1
         assert count_tool_error_fts("コンパイル失敗")? == 1
 
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(1), error_excerpt: "alpha gamma コンパイル失敗" },
         ])?
         assert count_tool_error_fts("alpha")? == 1
         assert count_tool_error_fts("gamma")? == 1
 
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
         ])?
         assert count_tool_error_fts("alpha")? == 0
         assert count_tool_error_fts("gamma")? == 0
         assert count_tool_error_fts("コンパイル失敗")? == 0
 
-        apply_tool_results("s1", [
+        let _ = apply_tool_results("s1", [
             aglog.domain.ParsedToolResult { call_id: "tu1", status: .Error, exit_code: .Some(2), error_excerpt: "clear check 失敗" },
         ])?
         assert count_tool_error_fts("clear")? == 1
@@ -255,5 +255,67 @@ test "discover_files walks all four harnesses, ignores missing dirs, and honors 
         std.sys.Env.Test.set("XDG_CACHE_HOME", "/xdg")
         assert aglog.discover.default_db_path(.None) == .Some("/xdg/aglog/index.db")
         assert aglog.discover.default_db_path(.Some("/override.db")) == .Some("/override.db")
+    }
+}
+
+test "V2 to V3 migration clears stale rows and apply_tool_results matches latest call_id and returns unmatched" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Memory } {
+        let v1_v2: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "initial_aglog_schema", up: SCHEMA_V1 },
+            sql.Migration { version: 2, name: "tool_calls_and_error_fts", up: SCHEMA_V2 },
+        ]
+        let _ = sql.migrate(v1_v2.view_of())?
+        apply_session_update("s1", .Agy, "/p/s1.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 1)?
+        insert_messages("s1", 0, [aglog.domain.ParsedMessage { role: .User, content: "stale v2 msg" }])?
+        insert_tool_calls("s1", 0, [
+            aglog.domain.ParsedToolCall { call_id: "step:2", tool_name: "run_command", tool_category: .Shell, arg_summary: "ls" },
+        ])?
+        let _ = apply_tool_results("s1", [
+            aglog.domain.ParsedToolResult { call_id: "step:2", status: .Error, exit_code: .Some(1), error_excerpt: "stale失敗" },
+        ])?
+        upsert_file_state(aglog.domain.FileState {
+            path: "/p/s1.jsonl",
+            harness: .Agy,
+            session_id: "s1",
+            mtime_ns: 1,
+            size: 10,
+            byte_offset: 10,
+            next_seq: 1,
+            next_tool_seq: 1,
+        })?
+
+        init_schema()?
+        assert dump_sessions()?.is_empty()
+        assert dump_messages()?.is_empty()
+        assert dump_tool_calls()?.is_empty()
+        assert count_tool_error_fts("stale失敗")? == 0
+        assert get_file_state("/p/s1.jsonl")? is .None
+
+        apply_session_update("s2", .Agy, "/p/s2.jsonl", aglog.domain.SessionPatch { cwd: .Some("/repo") }, 0)?
+        let early = apply_tool_results("s2", [
+            aglog.domain.ParsedToolResult { call_id: "step:99", status: .Running },
+        ])?
+        assert early.len() == 1 && early[0].call_id == "step:99"
+
+        insert_tool_calls("s2", 0, [
+            aglog.domain.ParsedToolCall { call_id: "step:31", tool_name: "run_command", tool_category: .Shell, arg_summary: "first" },
+        ])?
+        let rem1 = apply_tool_results("s2", [
+            aglog.domain.ParsedToolResult { call_id: "step:31", status: .Ok, exit_code: .Some(0) },
+        ])?
+        assert rem1.is_empty()
+
+        insert_tool_calls("s2", 1, [
+            aglog.domain.ParsedToolCall { call_id: "step:31", tool_name: "run_command", tool_category: .Shell, arg_summary: "rewound" },
+        ])?
+        let rem2 = apply_tool_results("s2", [
+            aglog.domain.ParsedToolResult { call_id: "step:31", status: .Error, exit_code: .Some(2), error_excerpt: "rewind boom" },
+        ])?
+        assert rem2.is_empty()
+
+        let snaps = dump_tool_calls()?
+        assert snaps.len() == 2
+        assert snaps[0].status == "ok" && snaps[0].exit_code == .Some(0)
+        assert snaps[1].status == "error" && snaps[1].exit_code == .Some(2) && snaps[1].error_excerpt == "rewind boom"
     }
 }

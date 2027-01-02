@@ -72,6 +72,8 @@ test "agy skip paths allocate zero heap bytes" {
     let p = "/u/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl"
     assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"content\":\"huge tool stdout blob\"}", p)?
     assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"error\":\"   \",\"content\":\"non-tool\"}", p)?
+    assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"CANCELED\",\"content\":\"aborted\"}", p)?
+    assert budget_agy_skip(b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"CHECKPOINT\",\"status\":\"DONE\"}", p)?
     assert budget_agy_skip(b"{\"step_index\":3,\"source\":\"SYSTEM\",\"type\":\"SYSTEM_MESSAGE\",\"content\":\"later message\"}", p)?
 }
 
@@ -546,11 +548,80 @@ test "all three parsers extract tool calls, categories, statuses, and bounded er
         agy_path,
     )?
     let .Record { tool_results: ge_fl_rs, .. } = ev_ge_float else { assert false; return }
-    assert ge_fl_rs.len() == 1 && ge_fl_rs[0].status == .Error && ge_fl_rs[0].exit_code is .None && ge_fl_rs[0].error_excerpt == "boom"
+    assert ge_fl_rs.len() == 1 && ge_fl_rs[0].call_id == "step:7" && ge_fl_rs[0].status == .Error && ge_fl_rs[0].exit_code is .None && ge_fl_rs[0].error_excerpt == "boom"
+
+    let ev_pr_multi = aglog.parser.agy.parse_line(
+        b"{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-31T00:00:01Z\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"/a\"}},{\"name\":\"run_command\",\"args\":{\"CommandLine\":\"ls\"}}]}",
+        agy_path,
+    )?
+    let .Record { tool_calls: agy_multi, .. } = ev_pr_multi else { assert false; return }
+    assert agy_multi.len() == 2 && agy_multi[0].call_id == "step:2" && agy_multi[1].call_id == "step:3"
+
+    let ev_leg_rc = aglog.parser.agy.parse_line(
+        b"{\"step_index\":3,\"source\":\"MODEL\",\"type\":\"RUN_COMMAND\",\"status\":\"DONE\",\"exit_code\":0,\"created_at\":\"2026-12-31T00:00:03Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: leg_rc_rs, .. } = ev_leg_rc else { assert false; return }
+    assert leg_rc_rs.len() == 1 && leg_rc_rs[0].call_id == "step:3" && leg_rc_rs[0].status == .Ok && leg_rc_rs[0].exit_code == .Some(0)
+
+    let ev_leg_vf = aglog.parser.agy.parse_line(
+        b"{\"step_index\":2,\"source\":\"MODEL\",\"type\":\"VIEW_FILE\",\"status\":\"DONE\",\"created_at\":\"2026-12-31T00:00:02Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: leg_vf_rs, .. } = ev_leg_vf else { assert false; return }
+    assert leg_vf_rs.len() == 1 && leg_vf_rs[0].call_id == "step:2" && leg_vf_rs[0].status == .Ok
+
+    let ev_leg_ld = aglog.parser.agy.parse_line(
+        b"{\"step_index\":4,\"source\":\"MODEL\",\"type\":\"LIST_DIRECTORY\",\"status\":\"ERROR\",\"created_at\":\"2026-12-31T00:00:04Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: leg_ld_rs, .. } = ev_leg_ld else { assert false; return }
+    assert leg_ld_rs.len() == 1 && leg_ld_rs[0].call_id == "step:4" && leg_ld_rs[0].status == .Error
+
+    let ev_inv = aglog.parser.agy.parse_line(
+        b"{\"step_index\":8,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"INVALID\",\"error\":\"bad call\",\"created_at\":\"2026-12-31T00:00:08Z\"}",
+        agy_path,
+    )?
+    let .Record { tool_results: inv_rs, .. } = ev_inv else { assert false; return }
+    assert inv_rs.len() == 1 && inv_rs[0].call_id == "step:8" && inv_rs[0].status == .Error && inv_rs[0].error_excerpt == "bad call"
+
+    let ev_can = aglog.parser.agy.parse_line(
+        b"{\"step_index\":9,\"source\":\"MODEL\",\"type\":\"GENERIC\",\"status\":\"CANCELED\",\"created_at\":\"2026-12-31T00:00:09Z\"}",
+        agy_path,
+    )?
+    assert ev_can is .Skip
+
+    let ev_adv_use = aglog.parser.claude.parse_line(
+        b"{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-31T00:01:00Z\",\"message\":{\"id\":\"m_adv\",\"content\":[{\"type\":\"server_tool_use\",\"id\":\"srv1\",\"name\":\"advisor\",\"input\":{}}]}}",
+        cl_path,
+        mut cl_state,
+    )?
+    let .Record { tool_calls: adv_tcs, .. } = ev_adv_use else { assert false; return }
+    assert adv_tcs.len() == 1 && adv_tcs[0].call_id == "srv1" && adv_tcs[0].tool_name == "advisor" && adv_tcs[0].tool_category == .Agent
+
+    let ev_adv_ok = aglog.parser.claude.parse_line(
+        b"{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-31T00:01:01Z\",\"message\":{\"id\":\"m_adv\",\"content\":[{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srv1\",\"content\":{\"type\":\"advisor_redacted_result\",\"encrypted_content\":\"opaque\"}}]}}",
+        cl_path,
+        mut cl_state,
+    )?
+    let .Record { tool_results: adv_ok_rs, .. } = ev_adv_ok else { assert false; return }
+    assert adv_ok_rs.len() == 1 && adv_ok_rs[0].call_id == "srv1" && adv_ok_rs[0].status == .Ok && adv_ok_rs[0].error_excerpt.is_empty()
+
+    let ev_adv_err = aglog.parser.claude.parse_line(
+        b"{\"type\":\"assistant\",\"sessionId\":\"s1\",\"timestamp\":\"2026-12-31T00:01:02Z\",\"message\":{\"id\":\"m_adv\",\"content\":[{\"type\":\"advisor_tool_result\",\"tool_use_id\":\"srv2\",\"content\":{\"type\":\"advisor_tool_result_error\",\"error_code\":\"unavailable\"}}]}}",
+        cl_path,
+        mut cl_state,
+    )?
+    let .Record { tool_results: adv_err_rs, .. } = ev_adv_err else { assert false; return }
+    assert adv_err_rs.len() == 1 && adv_err_rs[0].call_id == "srv2" && adv_err_rs[0].status == .Error && adv_err_rs[0].error_excerpt == "unavailable"
 
     assert aglog.domain.classify_tool_category("mcp__slack__read") == .Mcp
     assert aglog.domain.classify_tool_category("edit_file") == .FileWrite
+    assert aglog.domain.classify_tool_category("write_to_file") == .FileWrite
     assert aglog.domain.classify_tool_category("search_web") == .Search
     assert aglog.domain.classify_tool_category("invoke_subagent") == .Agent
+    assert aglog.domain.classify_tool_category("advisor") == .Agent
+    assert aglog.domain.classify_tool_category("spawn_agent") == .Agent
+    assert aglog.domain.classify_tool_category("SubagentHandback") == .Agent
     assert aglog.domain.classify_tool_category("custom_unknown") == .Other
 }

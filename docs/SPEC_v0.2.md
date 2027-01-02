@@ -31,7 +31,7 @@ Apply migration version 2 (`tool_calls_and_error_fts`) through `sql.migrate`.
 | `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | Rowid backing `tool_errors_fts` |
 | `session_id` | `TEXT NOT NULL` | Owning session ID |
 | `call_seq` | `INTEGER NOT NULL` | Monotonic per-session index (`UNIQUE(session_id, call_seq)`) |
-| `call_id` | `TEXT NOT NULL DEFAULT ''` | Harness call ID (`tool_use.id` or `call_id`), empty for Antigravity FIFO pairing |
+| `call_id` | `TEXT NOT NULL DEFAULT ''` | Harness call ID (`tool_use.id`, `call_id`, or `step:<N>` for Antigravity `step_index` correlation; empty falls back to FIFO) |
 | `tool_name` | `TEXT NOT NULL` | Raw harness tool name |
 | `tool_category` | `TEXT NOT NULL` | Normalized category: `shell`, `file_read`, `file_write`, `search`, `mcp`, `agent`, `other` |
 | `arg_summary` | `TEXT NOT NULL DEFAULT ''` | Single-line summary truncated to 160 characters |
@@ -62,6 +62,10 @@ Maintain `tool_errors_fts` through `WHEN`-guarded triggers so only rows with non
 
 Migration 2 clears `messages`, `sessions`, and `indexed_files` once so the next automatic incremental sync repopulates tool calls and messages for all existing local logs cleanly.
 
+### Schema V3 backfill (v0.2.1)
+
+Migration 3 (`rebackfill_tool_pairing_v021`) clears `tool_calls`, `messages`, `sessions`, and `indexed_files` once so existing v0.2.0 indexes repopulate with Claude `advisor_tool_result` pairing, Antigravity `step_index` correlation, and updated tool categories on the next sync.
+
 ## Tool categories
 
 Preserve the raw `tool_name` while mapping known names and prefixes into seven categories for cross-harness comparison:
@@ -69,16 +73,16 @@ Preserve the raw `tool_name` while mapping known names and prefixes into seven c
 - `mcp`: `mcp__*`, `mcp_*`, `ToolSearch`
 - `shell`: `Bash`, `exec`, `run_command`, `shell`, `shell_command`, `command_status`, `send_command_input`
 - `file_read`: `Read`, `read_file`, `view_file`, `view_file_outline`, `view_code_item`, `list_dir`, `NotebookRead`, `LS`
-- `file_write`: `Edit`, `MultiEdit`, `Write`, `NotebookEdit`, `edit_file`, `write_file`, `replace_file_content`, `multi_replace_file_content`, `apply_patch`
+- `file_write`: `Edit`, `MultiEdit`, `Write`, `NotebookEdit`, `edit_file`, `write_file`, `write_to_file`, `replace_file_content`, `multi_replace_file_content`, `apply_patch`
 - `search`: `Grep`, `Glob`, `WebSearch`, `WebFetch`, `search_web`, `grep_search`, `find_by_name`, `read_url_content`
-- `agent`: `Agent`, `Task`, `TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `swarm`, `run_workflow`, `delegate_task`
+- `agent`: `Agent`, `Task`, `TaskCreate`, `TaskUpdate`, `TaskList`, `TaskGet`, `SubagentHandback`, `SendMessage`, `TaskStop`, `advisor`, `spawn_agent`, `wait_agent`, `invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `swarm`, `run_workflow`, `delegate_task`
 - `other`: all other tool names
 
 ## Harness extraction and pairing
 
-- **Claude Code**: Extract `tool_use` and `server_tool_use` blocks from `assistant` records (`id`, `name`, compact `input` summary). Extract `tool_result` blocks from `user` records (`tool_use_id`, `is_error`, and `content` excerpt only when `is_error` is `true`). Skip successful `tool_result` content without allocating.
+- **Claude Code**: Extract `tool_use` and `server_tool_use` blocks from `assistant` records (`id`, `name`, compact `input` summary). Extract `tool_result` blocks from `user` records (`tool_use_id`, `is_error`, and `content` excerpt only when `is_error` is `true`), skipping successful `tool_result` content without allocating. Extract `advisor_tool_result` blocks from `assistant` records (`advisor_redacted_result` maps to `ok` without reading `encrypted_content`; `advisor_tool_result_error` maps to `error` with `error_code` excerpt).
 - **Codex**: Extract `custom_tool_call` and `function_call` (`call_id`, `name`, compact `input`/`arguments` summary). Pair `custom_tool_call_output` and `function_call_output` by `call_id`, inspecting `.Array` outputs per element, honoring `Script failed`, `Script error:`, and `Script running with cell ID `, prioritizing non-zero/zero plain-text header exit markers (`Exit code: ` / `Process exited with code `) before payload JSON, unwrapping `status: "fulfilled"` `value` objects, and detecting errors from `status: "rejected"`, `exit_code != 0` (top-level or `metadata.exit_code`), `isError: true`, `status` in `{"error", "failed"}`, or non-zero plain-text exit markers.
-- **Antigravity (`agy` and `agy-t3`)**: Extract `PLANNER_RESPONSE.tool_calls[]` (`name`, compact `args` summary) with empty `call_id`. Scan `GENERIC` records for `status`, `exit_code`, `error`, and `created_at` while skipping `content` completely, pairing `RUNNING` results with the oldest `pending` row and terminal `DONE`/`ERROR` results with the oldest `pending` or `running` row for that `session_id` in SQLite (FIFO across incremental appends).
+- **Antigravity (`agy` and `agy-t3`)**: Extract `PLANNER_RESPONSE.tool_calls[]` (`name`, compact `args` summary) with `call_id` set to `step:<step_index + 1 + idx>` (empty when `step_index` is absent). Scan `GENERIC` and legacy typed result records (`RUN_COMMAND`, `VIEW_FILE`, `LIST_DIRECTORY`, `CODE_ACTION`, `GREP_SEARCH`, `SEARCH_WEB`, `ASK_QUESTION`, `READ_URL_CONTENT`, `INVOKE_SUBAGENT`) for `status`, `exit_code`, `error`, and `created_at` while skipping `content` completely. Treat `INVALID` as `error` and skip `CANCELED` with zero allocation. Pair results by `step:<step_index>` against the latest matching `call_seq` (preserving pre-rewind rows), defer result-before-call records until their `PLANNER_RESPONSE` arrives, and fall back to FIFO only when `call_id` is empty.
 
 ## CLI commands (Milestone 2)
 

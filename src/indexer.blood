@@ -322,11 +322,15 @@ pub fn sync(
                 let cur_tool_seq = start_tool_seq
                 let pending_calls: Vec<aglog.domain.ParsedToolCall> = []
                 let pending_results: Vec<aglog.domain.ParsedToolResult> = []
+                let deferred_results: Vec<aglog.domain.ParsedToolResult> = []
                 for op in move scan.tool_ops {
                     match move op {
                         .Call(tc) => {
                             if !pending_results.is_empty() {
-                                aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
+                                let rem = aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
+                                for u in move rem {
+                                    deferred_results.push(move u)
+                                }
                                 pending_results.clear()
                             }
                             pending_calls.push(move tc)
@@ -337,6 +341,9 @@ pub fn sync(
                                 aglog.db.insert_tool_calls(final_sid, cur_tool_seq, pending_calls.view_of())?
                                 cur_tool_seq += n
                                 pending_calls.clear()
+                                if !deferred_results.is_empty() {
+                                    deferred_results = aglog.db.apply_tool_results(final_sid, deferred_results.view_of())?
+                                }
                             }
                             pending_results.push(move tr)
                         }
@@ -344,9 +351,12 @@ pub fn sync(
                 }
                 if !pending_calls.is_empty() {
                     aglog.db.insert_tool_calls(final_sid, cur_tool_seq, pending_calls.view_of())?
+                    if !deferred_results.is_empty() {
+                        let _ = aglog.db.apply_tool_results(final_sid, deferred_results.view_of())?
+                    }
                 }
                 if !pending_results.is_empty() {
-                    aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
+                    let _ = aglog.db.apply_tool_results(final_sid, pending_results.view_of())?
                 }
                 aglog.db.upsert_file_state(state)?
             }

@@ -50,7 +50,7 @@ priv fn seed_sample_data() needs { sql.Db } fails { sql.Error } {
         aglog.domain.ParsedToolCall { call_id: "tu2", tool_name: "Read", tool_category: .FileRead, arg_summary: "src/main.blood", timestamp: "2026-12-28T10:02:00Z" },
         aglog.domain.ParsedToolCall { call_id: "tu3", tool_name: "Bash", tool_category: .Shell, arg_summary: "side cmd", timestamp: "2026-12-28T10:03:00Z", is_sidechain: true },
     ])?
-    aglog.db.apply_tool_results("claude-alpha-1", [
+    let _ = aglog.db.apply_tool_results("claude-alpha-1", [
         aglog.domain.ParsedToolResult { call_id: "tu1", status: .Ok, exit_code: .Some(0) },
         aglog.domain.ParsedToolResult { call_id: "tu2", status: .Error, exit_code: .Some(1), error_excerpt: "permission denied コンパイル失敗" },
         aglog.domain.ParsedToolResult { call_id: "tu3", status: .Error, exit_code: .Some(2), error_excerpt: "sidechain boom" },
@@ -59,7 +59,7 @@ priv fn seed_sample_data() needs { sql.Db } fails { sql.Error } {
     aglog.db.insert_tool_calls("claude-alpha-2", 0, [
         aglog.domain.ParsedToolCall { call_id: "tu4", tool_name: "Grep", tool_category: .Search, arg_summary: "needle", timestamp: "2026-12-28T10:01:30Z", is_sidechain: true },
     ])?
-    aglog.db.apply_tool_results("claude-alpha-2", [
+    let _ = aglog.db.apply_tool_results("claude-alpha-2", [
         aglog.domain.ParsedToolResult { call_id: "tu4", status: .Error },
     ])?
 
@@ -69,7 +69,7 @@ priv fn seed_sample_data() needs { sql.Db } fails { sql.Error } {
         aglog.domain.ParsedToolCall { call_id: "cx3", tool_name: "exec", tool_category: .Shell, arg_summary: "sleep 10", timestamp: "2026-12-30T15:03:00Z" },
         aglog.domain.ParsedToolCall { call_id: "cx4", tool_name: "edit_file", tool_category: .FileWrite, arg_summary: "src/query.blood", timestamp: "2026-12-30T15:04:00Z" },
     ])?
-    aglog.db.apply_tool_results("codex-beta-1", [
+    let _ = aglog.db.apply_tool_results("codex-beta-1", [
         aglog.domain.ParsedToolResult { call_id: "cx1", status: .Ok, exit_code: .Some(0) },
         aglog.domain.ParsedToolResult { call_id: "cx2", status: .Error, exit_code: .Some(1), error_excerpt: "timeout connecting" },
         aglog.domain.ParsedToolResult { call_id: "cx3", status: .Running },
@@ -414,7 +414,7 @@ test "tools, errors, and show cover subagent direct view, fractional rates, rate
         aglog.db.insert_tool_calls("codex-sub-1", 0, [
             aglog.domain.ParsedToolCall { call_id: "cs1", tool_name: "exec", tool_category: .Shell, arg_summary: "sub cmd", timestamp: "" },
         ])?
-        aglog.db.apply_tool_results("codex-sub-1", [
+        let _ = aglog.db.apply_tool_results("codex-sub-1", [
             aglog.domain.ParsedToolResult { call_id: "cs1", status: .Error, exit_code: .Some(1), error_excerpt: "subagent codex err" },
         ])?
 
@@ -450,7 +450,7 @@ test "tools, errors, and show cover subagent direct view, fractional rates, rate
             aglog.domain.ParsedToolCall { call_id: "tb2", tool_name: "TieBig", tool_category: .Other, arg_summary: "e", timestamp: "2026-12-27T02:01:00Z" },
             aglog.domain.ParsedToolCall { call_id: "ts1", tool_name: "TieSmall", tool_category: .Other, arg_summary: "f", timestamp: "2026-12-27T03:00:00Z" },
         ])?
-        aglog.db.apply_tool_results("rate-s1", [
+        let _ = aglog.db.apply_tool_results("rate-s1", [
             aglog.domain.ParsedToolResult { call_id: "rf1", status: .Error, error_excerpt: "frac err" },
             aglog.domain.ParsedToolResult { call_id: "rf2", status: .Ok },
             aglog.domain.ParsedToolResult { call_id: "rf3", status: .Ok },
